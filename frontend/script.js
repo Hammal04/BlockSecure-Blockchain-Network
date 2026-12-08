@@ -53,6 +53,9 @@ function mockApi(path, options = {}) {
 
 async function api(path, options = {}) {
   if (DEMO) return mockApi(path, options);
+  if (!API) {
+    throw new Error('Backend API URL is not configured. Deploy the BlockSecure backend, then set window.BLOCKSECURE_API_URL in frontend/config.js to its HTTPS URL.');
+  }
   const init = { ...options };
   if (init.body) init.headers = { 'Content-Type': 'application/json' };
   const res = await fetch(API + path, init);
