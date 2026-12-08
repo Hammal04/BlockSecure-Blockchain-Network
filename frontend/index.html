@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="BlockSecure blockchain-based secure data communication network.">
+  <title>BlockSecure — Secure Data Communication</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="login">
+  <main class="card login">
+    <h1>BlockSecure</h1>
+    <p class="hint">Secure, signed message integrity recorded on Hyperledger Fabric.</p>
+    <label for="name">Your name</label>
+    <input id="name" type="text" placeholder="e.g. Hammal" autocomplete="off">
+    <button id="loginBtn">Continue</button>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <p class="hint">Message text remains in your browser. Only the SHA-256 digest and signature metadata are sent to the ledger.</p>
+  </main>
+  <script src="script.js"></script>
+</body>
+</html>
