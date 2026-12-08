@@ -9,7 +9,7 @@ This folder is a static frontend intended for Vercel.
 4. Deploy.
 
 ## Backend connection
-The frontend calls a real BlockSecure API; demo/localStorage mode is disabled. By default API calls use the same origin. For a separately hosted backend, set `window.BLOCKSECURE_API_URL` before loading `script.js`, or replace the API constant with your deployed HTTPS API URL and redeploy.
+The frontend calls a real BlockSecure API; demo/localStorage mode is disabled. By default API calls use the same origin. For a separately hosted backend, edit `config.js` and set `window.BLOCKSECURE_API_URL = "https://your-api-host";`. The config file is loaded before `script.js` on each page. Redeploy after changing it.
 
 The API must have:
 - A publicly reachable HTTPS URL from the browser
