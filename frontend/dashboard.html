@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BlockSecure - Messages</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="dashboard">
+  <header class="bar">
+    <strong>BlockSecure</strong>
+    <span>Logged in as <b id="who"></b></span>
+    <button id="logoutBtn" class="ghost">Log out</button>
+  </header>
+
+  <div class="layout">
+    <section class="card">
+      <h2>Send a message</h2>
+      <label for="receiver">Receiver ID</label>
+      <input id="receiver" type="text" placeholder="Org2MSP::recipient">
+      <label for="text">Message</label>
+      <textarea id="text" rows="5" placeholder="Type your message"></textarea>
+      <button id="sendBtn">Sign and send</button>
+      <p class="hint">Your message text stays in this browser. Only its hash and signature go to the ledger.</p>
+    </section>
+
+    <section class="card">
+      <h2>Messages</h2>
+      <div class="filters">
+        <select id="filterType">
+          <option value="all">All messages</option>
+          <option value="receiver">Received by</option>
+          <option value="sender">Sent by</option>
+        </select>
+        <input id="filterValue" type="text" placeholder="ID to filter by">
+        <button id="refreshBtn" class="ghost">Refresh</button>
+      </div>
+      <div id="messages"></div>
+    </section>
+  </div>
+  <p id="status" class="status"></p>
+  <script src="script.js"></script>
+</body>
+</html>
