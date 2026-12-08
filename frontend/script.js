@@ -1,5 +1,5 @@
 // ===== Settings =====
-const API = 'http://127.0.0.1:3000';       // your backend address
+const API = (window.BLOCKSECURE_API_URL || '').replace(/\/$/, ''); // same-origin by default; set for separate API host
 const ALGO = 'RSA-PKCS1V15-SHA256';         // signing algorithm the backend supports
 
 // ===== Small helpers =====
@@ -16,7 +16,7 @@ function setStatus(msg, type) {
 }
 
 // ===== Demo mode: a fake backend that keeps records in this browser =====
-const DEMO = true;   // set to false to use the real backend
+const DEMO = false; // always use the real Hyperledger Fabric API
 function mockApi(path, options = {}) {
   const method = options.method || 'GET';
   const body = options.body ? JSON.parse(options.body) : {};
