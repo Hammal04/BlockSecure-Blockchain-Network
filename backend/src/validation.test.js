@@ -7,6 +7,7 @@ import {
   validateRecordMessage,
   validateSigningKeyChallenge,
   validateSigningKeyRegistration,
+  validateEncryptedSigningKeyBackup,
 } from "./validation.js";
 
 const publicKeyPem = "-----BEGIN PUBLIC KEY-----\nYWJj\n-----END PUBLIC KEY-----";
@@ -26,6 +27,21 @@ test("validates SHA-256 hex digests", () => {
 test("validates Base64 signatures", () => {
   assert.equal(isValidBase64(Buffer.from("signature").toString("base64")), true);
   assert.equal(isValidBase64("not base64!"), false);
+});
+
+test("validates password-encrypted application signing-key backups", () => {
+  const backup = {
+    version: 1,
+    kdf: "PBKDF2-SHA256",
+    iterations: 310000,
+    cipher: "AES-256-GCM",
+    salt: Buffer.alloc(16, 1).toString("base64"),
+    iv: Buffer.alloc(12, 2).toString("base64"),
+    ciphertext: Buffer.alloc(64, 3).toString("base64"),
+  };
+  assert.deepEqual(validateEncryptedSigningKeyBackup(backup), []);
+  assert.notDeepEqual(validateEncryptedSigningKeyBackup({ ...backup, iterations: 1 }), []);
+  assert.notDeepEqual(validateEncryptedSigningKeyBackup({ ...backup, iv: "bad" }), []);
 });
 
 test("accepts a valid RecordMessage request", () => {
