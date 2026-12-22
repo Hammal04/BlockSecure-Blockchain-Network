@@ -19,6 +19,7 @@ import {
   validateRecordMessage,
   validateSigningKeyChallenge,
   validateSigningKeyRegistration,
+  validateEncryptedSigningKeyBackup,
 } from "./src/validation.js";
 
 const app = express();
@@ -199,6 +200,50 @@ app.get("/api/auth/me", requireAuth, async (request, response) => {
 
 app.get("/api/users", requireAuth, (_request, response) => {
   response.json(userStore.listPublic());
+});
+
+// The server stores only the browser's password-encrypted key backup. It
+// cannot decrypt this bundle; the user password is never used as a server key.
+app.get("/api/account/signing-key-backup", requireAuth, (request, response) => {
+  if (!request.user.encryptedApplicationSigningKeyBackup) {
+    return response.status(404).json({ error: "No encrypted application-key backup exists for this account." });
+  }
+  return response.json({
+    backup: request.user.encryptedApplicationSigningKeyBackup,
+    publicKeySha256: request.user.applicationPublicKeySha256,
+  });
+});
+
+app.put("/api/account/signing-key-backup", requireAuth, async (request, response) => {
+  const errors = validateEncryptedSigningKeyBackup(request.body?.backup);
+  if (errors.length) return response.status(400).json({ error: "Invalid encrypted key backup.", details: errors });
+  const fingerprint = request.body?.publicKeySha256;
+  if (typeof fingerprint !== "string" || !/^[a-fA-F0-9]{64}$/.test(fingerprint)) {
+    return response.status(400).json({ error: "publicKeySha256 must be a 64-character hexadecimal fingerprint." });
+  }
+
+  try {
+    const registered = await withUserContract(request.user, (contract) => contract.evaluateTransaction("GetSigningKey"));
+    const registeredKey = decodeResult(registered);
+    if (registeredKey.publicKeySha256 !== fingerprint.toLowerCase()) {
+      return response.status(409).json({ error: "The backup fingerprint does not match this account's registered Fabric signing key." });
+    }
+    const updated = {
+      ...request.user,
+      encryptedApplicationSigningKeyBackup: request.body.backup,
+      applicationPublicKeySha256: fingerprint.toLowerCase(),
+      applicationKeyBackupUpdatedAt: new Date().toISOString(),
+    };
+    await userStore.update(updated);
+    return response.json({ message: "Encrypted signing-key backup saved for this account." });
+  } catch (error) {
+    const detail = String(error?.message || "");
+    if (detail.includes("no signing key is registered")) {
+      return response.status(409).json({ error: "Register this account's application signing key before backing it up." });
+    }
+    console.error("Encrypted signing-key backup update failed:", detail);
+    return response.status(502).json({ error: "Unable to verify or save the encrypted signing-key backup." });
+  }
 });
 
 // All signing-key operations use the Fabric identity belonging to the logged-in account.
