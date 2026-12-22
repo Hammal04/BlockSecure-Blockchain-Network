@@ -16,12 +16,12 @@ The Fabric CA CLI is used only for registration/enrollment. Transaction submissi
 - The server hashes the password with scrypt and creates a unique random Fabric CA enrollment ID for that account.
 - The CA issues a distinct client certificate and key for each account. The browser never receives the CA registrar credential.
 - The user's Fabric private key is encrypted in the local account store with AES-256-GCM and BLOCKSECURE_ENCRYPTION_KEY.
-- Each browser account generates its own RSA-2048 application signing key. The private JWK is encrypted in that browser's local storage using PBKDF2-SHA256 and AES-256-GCM with the user's password. A session-only copy is kept in sessionStorage for the active tab.
+- Each browser account generates its own RSA-2048 application signing key. The private JWK is encrypted in the browser using PBKDF2-SHA256 and AES-256-GCM with the user's password. Only the encrypted bundle is backed up in the account store; the server cannot decrypt it. A decrypted session-only copy is kept in sessionStorage for the active tab.
 - The browser proves possession of its application private key when registering the public key on the ledger. The Go chaincode binds that key to the account's individual Fabric certificate identity.
 - Message plaintext remains in the sender's browser. Fabric stores only digest, signature, receiver account ID, and transaction metadata.
 - API message reads are filtered to the authenticated sender identity or authenticated receiver account ID.
 
-If a browser key backup is lost after registration, the app deliberately refuses to silently generate a replacement. Restore the encrypted key backup or implement an explicitly authorized key-rotation/recovery process.
+The browser's encrypted application-key backup is synchronized to the user's account record after the backend verifies its fingerprint against Fabric. A user can log in from another browser and unlock the same key with the account password. The API stores only the encrypted bundle and cannot decrypt it. If both browser and server backups are lost after registration, the app deliberately refuses to silently generate a replacement; an explicitly authorized key-rotation/recovery process is required.
 
 ## Requirements
 
@@ -89,6 +89,8 @@ Public:
 Authenticated with Authorization: Bearer token:
 - GET /api/auth/me — current application and Fabric identity metadata
 - GET /api/users — account directory (no credentials or private keys)
+- GET /api/account/signing-key-backup — retrieve the user's opaque password-encrypted app-key backup
+- PUT /api/account/signing-key-backup — save a backup only when its public-key fingerprint matches the ledger registration
 - POST /api/signing-key/challenge
 - POST /api/signing-key
 - GET /api/signing-key
