@@ -16,11 +16,14 @@ msp/
 channel-artifacts/
 system-genesis-block/
 
+# Local multi-user account database, encrypted identity records, and CA admin wallet
+backend/data/
+
 # Local backups
 backups/
 *_backup.go
 
-# Vendored dependencies (recreated by Fabric chaincode deployment)
+# Vendored dependencies
 vendor/
 
 # Go build/test artifacts
