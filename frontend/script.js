@@ -120,7 +120,14 @@ async function importApplicationSigningKey(privateJwk) {
   sessionStorage.setItem("bs_active_private_jwk", JSON.stringify(privateJwk));
 }
 
-async function createAccountSigningKey(user, password) {
+async function fingerprintPublicPem(pem) {
+  const base64 = pem.replace(/-----[^-]+-----/g, "").replace(/\\s/g, "");
+  const der = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+  const digest = await crypto.subtle.digest("SHA-256", der);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function createAccountSigningKey(password) {
   const pair = await crypto.subtle.generateKey(
     {
       name: "RSASSA-PKCS1-v1_5",
@@ -134,10 +141,8 @@ async function createAccountSigningKey(user, password) {
   const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
   const publicPem = await publicPemFromPrivateJwk(privateJwk);
   const encryptedBundle = await encryptPrivateJwk(privateJwk, password);
-  localStorage.setItem(storageKey("private-key-encrypted", user.id), JSON.stringify(encryptedBundle));
-  localStorage.setItem(storageKey("public-key", user.id), publicPem);
   await importApplicationSigningKey(privateJwk);
-  return publicPem;
+  return { privateJwk, publicPem, encryptedBundle };
 }
 
 async function sign(text) {
@@ -161,28 +166,14 @@ function storeSession(token, user) {
 }
 
 async function ensureApplicationKey(password) {
-  const encryptedBundle = localStorage.getItem(storageKey("private-key-encrypted", activeUser.id));
-  let privateJwk;
-  let publicPem;
+  const localBundleValue = localStorage.getItem(storageKey("private-key-encrypted", activeUser.id));
+  const localPublicPem = localStorage.getItem(storageKey("public-key", activeUser.id));
 
-  if (encryptedBundle) {
-    privateJwk = await decryptPrivateJwk(JSON.parse(encryptedBundle), password);
-    publicPem = await publicPemFromPrivateJwk(privateJwk);
-    const savedPublicPem = localStorage.getItem(storageKey("public-key", activeUser.id));
-    if (savedPublicPem && normPem(savedPublicPem) !== normPem(publicPem)) {
-      throw new Error("The saved public key does not match the encrypted private key. Restore the correct key backup.");
-    }
-    localStorage.setItem(storageKey("public-key", activeUser.id), publicPem);
-    await importApplicationSigningKey(privateJwk);
-  } else {
-    // Do not silently generate a replacement if this Fabric identity already has a key.
-    try {
-      await api("/api/signing-key");
-      throw new Error("This account already has a signing key registered, but its browser key backup is missing. Restore the original encrypted key backup; a new key cannot replace it automatically.");
-    } catch (error) {
-      if (error.status !== 404) throw error;
-    }
-    publicPem = await createAccountSigningKey(activeUser, password);
+  let remoteBackup = null;
+  try {
+    remoteBackup = await api("/api/account/signing-key-backup");
+  } catch (error) {
+    if (error.status !== 404) throw error;
   }
 
   let registered = null;
@@ -192,24 +183,99 @@ async function ensureApplicationKey(password) {
     if (error.status !== 404) throw error;
   }
 
-  if (registered?.publicKeyPem) {
-    if (normPem(registered.publicKeyPem) !== normPem(publicPem)) {
-      throw new Error("This account's saved signing key differs from its Fabric registration. Restore the original encrypted key backup; do not delete the ledger registration.");
-    }
-    return;
+  const candidates = [];
+  if (localBundleValue) {
+    candidates.push({ source: "this browser", bundle: JSON.parse(localBundleValue), expectedPem: localPublicPem });
+  }
+  if (remoteBackup?.backup) {
+    candidates.push({
+      source: "account backup",
+      bundle: remoteBackup.backup,
+      expectedFingerprint: remoteBackup.publicKeySha256 || null,
+    });
   }
 
-  setStatus("Registering your unique signing key on Hyperledger Fabric...");
-  const challengeResponse = await api("/api/signing-key/challenge", {
-    method: "POST",
-    body: JSON.stringify({ publicKeyPem: publicPem, signatureAlgorithm: ALGO }),
-  });
-  const challenge = challengeResponse.challenge;
-  if (typeof challenge !== "string" || !challenge) throw new Error("Fabric returned an invalid signing-key challenge.");
-  const proofSignature = await sign(challenge);
-  await api("/api/signing-key", {
-    method: "POST",
-    body: JSON.stringify({ publicKeyPem: publicPem, signatureAlgorithm: ALGO, proofSignature }),
+  let selected = null;
+  let candidateErrors = [];
+  for (const candidate of candidates) {
+    try {
+      const privateJwk = await decryptPrivateJwk(candidate.bundle, password);
+      const publicPem = await publicPemFromPrivateJwk(privateJwk);
+      const fingerprint = await fingerprintPublicPem(publicPem);
+      if (candidate.expectedPem && normPem(candidate.expectedPem) !== normPem(publicPem)) {
+        throw new Error("The browser's saved public key does not match its encrypted private key.");
+      }
+      if (candidate.expectedFingerprint && candidate.expectedFingerprint.toLowerCase() !== fingerprint) {
+        throw new Error("The account backup fingerprint does not match its encrypted private key.");
+      }
+      if (registered && (
+        fingerprint !== registered.publicKeySha256
+        || normPem(registered.publicKeyPem) !== normPem(publicPem)
+      )) {
+        candidateErrors.push(candidate.source + " does not match the key registered on Fabric");
+        continue;
+      }
+      selected = { ...candidate, privateJwk, publicPem, fingerprint };
+      break;
+    } catch (error) {
+      candidateErrors.push(candidate.source + ": " + error.message);
+    }
+  }
+
+  if (!selected && registered) {
+    throw new Error(
+      "A signing key is already registered for this Fabric account, but neither available encrypted backup matches it. Restore the original encrypted browser/account backup. The ledger key will not be replaced automatically."
+      + (candidateErrors.length ? " " + candidateErrors.join("; ") : ""),
+    );
+  }
+
+  if (!selected && candidates.length > 0 && !registered) {
+    throw new Error("An encrypted signing-key backup exists but could not be unlocked. Check your password or restore a valid backup.");
+  }
+
+  if (!selected) {
+    setStatus("Creating a unique application signing key for this account...");
+    const created = await createAccountSigningKey(password);
+    selected = {
+      bundle: created.encryptedBundle,
+      privateJwk: created.privateJwk,
+      publicPem: created.publicPem,
+      fingerprint: await fingerprintPublicPem(created.publicPem),
+    };
+  } else {
+    await importApplicationSigningKey(selected.privateJwk);
+  }
+
+  localStorage.setItem(storageKey("private-key-encrypted", activeUser.id), JSON.stringify(selected.bundle));
+  localStorage.setItem(storageKey("public-key", activeUser.id), selected.publicPem);
+
+  if (!registered) {
+    setStatus("Registering your unique signing key on Hyperledger Fabric...");
+    const challengeResponse = await api("/api/signing-key/challenge", {
+      method: "POST",
+      body: JSON.stringify({ publicKeyPem: selected.publicPem, signatureAlgorithm: ALGO }),
+    });
+    const challenge = challengeResponse.challenge;
+    if (typeof challenge !== "string" || !challenge) throw new Error("Fabric returned an invalid signing-key challenge.");
+    const proofSignature = await sign(challenge);
+    await api("/api/signing-key", {
+      method: "POST",
+      body: JSON.stringify({
+        publicKeyPem: selected.publicPem,
+        signatureAlgorithm: ALGO,
+        proofSignature,
+      }),
+    });
+  }
+
+  // Upload only the password-encrypted bundle. The API checks its fingerprint
+  // against the ledger before storing it, and never sees the plaintext JWK.
+  await api("/api/account/signing-key-backup", {
+    method: "PUT",
+    body: JSON.stringify({
+      backup: selected.bundle,
+      publicKeySha256: selected.fingerprint,
+    }),
   });
 }
 
