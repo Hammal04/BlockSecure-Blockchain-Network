@@ -15,6 +15,7 @@ export class UserStore {
 
   async initialize() {
     await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") await fs.chmod(path.dirname(this.filePath), 0o700);
     let parsed = [];
     try {
       parsed = JSON.parse(await fs.readFile(this.filePath, "utf8"));
@@ -33,7 +34,7 @@ export class UserStore {
   async persist() {
     const snapshot = JSON.stringify([...this.users.values()], null, 2);
     const temporaryPath = this.filePath + "." + process.pid + ".tmp";
-    this.writeQueue = this.writeQueue.then(async () => {
+    this.writeQueue = this.writeQueue.catch(() => {}).then(async () => {
       await fs.writeFile(temporaryPath, snapshot, { encoding: "utf8", mode: 0o600 });
       await fs.rename(temporaryPath, this.filePath);
       await fs.chmod(this.filePath, 0o600);
