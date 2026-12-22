@@ -184,8 +184,13 @@ async function ensureApplicationKey(password) {
   }
 
   const candidates = [];
+  let candidateErrors = [];
   if (localBundleValue) {
-    candidates.push({ source: "this browser", bundle: JSON.parse(localBundleValue), expectedPem: localPublicPem });
+    try {
+      candidates.push({ source: "this browser", bundle: JSON.parse(localBundleValue), expectedPem: localPublicPem });
+    } catch {
+      candidateErrors.push("this browser has an unreadable encrypted key backup");
+    }
   }
   if (remoteBackup?.backup) {
     candidates.push({
@@ -196,7 +201,6 @@ async function ensureApplicationKey(password) {
   }
 
   let selected = null;
-  let candidateErrors = [];
   for (const candidate of candidates) {
     try {
       const privateJwk = await decryptPrivateJwk(candidate.bundle, password);
