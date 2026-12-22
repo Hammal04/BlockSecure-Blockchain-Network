@@ -1,0 +1,22 @@
+{
+  "alice": {
+    "role": "user",
+    "active": true,
+    "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZapKpEqdmqTr3JifIigfyxjs3YfF\nbrL/cCuttw685kZs06wP8MT5r4ImoUxkTc+uAm+F2SzmWlQsSvob30s9Lw==\n-----END PUBLIC KEY-----\n"
+  },
+  "bob": {
+    "role": "user",
+    "active": true,
+    "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEt8gLBRjSQ1219egE5n0hwp2Hy5XK\nVRQOQ/XIb0ic4dcZiIVqBuxIPwI8Z/TejM0KJ7aJh5NwE7sH1M9cUkUBug==\n-----END PUBLIC KEY-----\n"
+  },
+  "admin": {
+    "role": "admin",
+    "active": true,
+    "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMmLnxqpC6dPopsSEHQhxmaA7Hkin\nRJNciI6nHVI0uyGApQW2ykAxImca+u4YlZa3pMsjEYI2o27njSeSxBcWgQ==\n-----END PUBLIC KEY-----\n"
+  },
+  "auditor": {
+    "role": "auditor",
+    "active": true,
+    "publicKey": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZAJDv3uLGKCIa/5XIqCxzPuUI2Ef\naVCQubR/nToU48fqR1R2ZdOv8EVMAYJ+FC399XkyMcQuv1iCrJgk+Fyreg==\n-----END PUBLIC KEY-----\n"
+  }
+}
