@@ -55,10 +55,12 @@ async function ensureRegistrarMsp() {
   const adminMsp = resolvePath(process.env.FABRIC_CA_ADMIN_MSP_DIR || "data/ca-admin-msp");
   const adminCertificate = path.join(adminMsp, "signcerts", "cert.pem");
 
+  await fs.access(tlsCert);
   await fs.mkdir(path.dirname(adminMsp), { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") await fs.chmod(path.dirname(adminMsp), 0o700);
   try {
     await fs.access(adminCertificate);
-    await fs.access(path.join(adminMsp, "keystore"));
+    await findPrivateKey(adminMsp);
   } catch {
     await fs.rm(adminMsp, { recursive: true, force: true });
     await fs.mkdir(adminMsp, { recursive: true, mode: 0o700 });
@@ -70,6 +72,7 @@ async function ensureRegistrarMsp() {
       "--tls.certfiles", tlsCert,
     ]);
     await fs.chmod(adminMsp, 0o700);
+    if (process.platform !== "win32") await fs.chmod(path.join(adminMsp, "keystore"), 0o700);
   }
   return { caUrl, caName, tlsCert, adminMsp };
 }
@@ -82,6 +85,7 @@ export async function provisionFabricIdentity() {
   const enrollmentSecret = randomBytes(32).toString("base64url");
   const dataDirectory = resolvePath(process.env.BLOCKSECURE_DATA_DIR || "data");
   await fs.mkdir(dataDirectory, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") await fs.chmod(dataDirectory, 0o700);
   const temporaryRoot = await fs.mkdtemp(path.join(dataDirectory, "enroll-"));
   const userMsp = path.join(temporaryRoot, "msp");
 
