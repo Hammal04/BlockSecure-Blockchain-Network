@@ -121,7 +121,7 @@ async function importApplicationSigningKey(privateJwk) {
 }
 
 async function fingerprintPublicPem(pem) {
-  const base64 = pem.replace(/-----[^-]+-----/g, "").replace(/\\s/g, "");
+  const base64 = pem.replace(/-----[^-]+-----/g, "").replace(/\s/g, "");
   const der = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
   const digest = await crypto.subtle.digest("SHA-256", der);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
