@@ -29,7 +29,7 @@
     <button id="toggleModeBtn" type="button" class="ghost">New to BlockSecure? Create an account</button>
 
     <p id="status" class="status" role="status" aria-live="polite"></p>
-    <p class="hint security-note">Your application private signing key is encrypted in this browser using your account password. The server stores each user's Fabric enrollment key encrypted at rest. Neither private key is written to the blockchain.</p>
+    <p class="hint security-note">Your application private signing key is encrypted with your account password. An encrypted backup is synced to your account so you can use another browser; the server cannot decrypt it. Your Fabric enrollment key is encrypted at rest on the server. Neither private key is written to the blockchain.</p>
     <p class="hint">Message plaintext stays in the sender's browser. The ledger stores only its digest, signature, and metadata.</p>
   </main>
   <script src="config.js"></script>
