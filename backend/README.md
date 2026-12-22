@@ -1,164 +1,129 @@
-# BlockSecure Node.js API
+# BlockSecure Node.js API — Multi-user Option B
 
-This service connects the BlockSecure Go chaincode to a frontend using the official Hyperledger Fabric Gateway Node client. Gateway writes use `submitTransaction`; ledger reads use `evaluateTransaction`. See the [Fabric Gateway Node API](https://hyperledger.github.io/fabric-gateway/main/api/node/) and [Fabric Gateway overview](https://hyperledger-fabric.readthedocs.io/en/latest/gateway.html).
+This version uses username/password accounts. Each account is provisioned with its own Fabric CA client identity, and each browser account has its own application signing-key pair. The server opens a Fabric Gateway session using the authenticated account's certificate and private key.
+
+## Security and deployment scope
+
+This is a local-coursework / single-server prototype, not a production identity service. It uses a local JSON account store and a server-side encrypted copy of each user's Fabric enrollment private key. The CA registrar credentials and registrar MSP are also held on the server. Keep the backend bound to localhost, protect the machine and backups, and do not expose this service to the public Internet.
+
+For production, replace the local JSON store with a transactional database, store CA registrar credentials and encryption keys in a managed secrets service/HSM, use a dedicated identity-provisioning service, add account recovery and certificate revocation, HTTPS, stronger rate limiting, monitoring, and a formal key-rotation workflow.
+
+The Fabric CA CLI is used only for registration/enrollment. Transaction submission uses the Fabric Gateway client. Fabric CA Node SDK libraries have been marked deprecated for applications targeting Fabric v2.5+, so this implementation shells out to the supported fabric-ca-client CLI.
+
+## Account and key model
+
+- Signup accepts a username and password (minimum 12 characters).
+- The server hashes the password with scrypt and creates a unique random Fabric CA enrollment ID for that account.
+- The CA issues a distinct client certificate and key for each account. The browser never receives the CA registrar credential.
+- The user's Fabric private key is encrypted in the local account store with AES-256-GCM and BLOCKSECURE_ENCRYPTION_KEY.
+- Each browser account generates its own RSA-2048 application signing key. The private JWK is encrypted in that browser's local storage using PBKDF2-SHA256 and AES-256-GCM with the user's password. A session-only copy is kept in sessionStorage for the active tab.
+- The browser proves possession of its application private key when registering the public key on the ledger. The Go chaincode binds that key to the account's individual Fabric certificate identity.
+- Message plaintext remains in the sender's browser. Fabric stores only digest, signature, receiver account ID, and transaction metadata.
+- API message reads are filtered to the authenticated sender identity or authenticated receiver account ID.
+
+If a browser key backup is lost after registration, the app deliberately refuses to silently generate a replacement. Restore the encrypted key backup or implement an explicitly authorized key-rotation/recovery process.
 
 ## Requirements
 
 - Node.js 20 or newer
-- A running Hyperledger Fabric test network with the current `blocksecure` message-ledger chaincode deployed and committed
-- A Fabric X.509 identity and private key for the Gateway connection
-- The TLS CA certificate for the peer Gateway endpoint
-- An application signing key (ECDSA, RSA, or Ed25519). It can be separate from the Fabric enrollment key.
+- Docker and a running Hyperledger Fabric test network with the Org1 CA, peer Gateway and channel running
+- fabric-ca-client CLI available at ../../fabric-samples/bin/fabric-ca-client relative to backend, or set FABRIC_CA_CLIENT_BIN to its exact path
+- Current BlockSecure message-ledger chaincode deployed with the GetMyIdentity transaction
+- OpenSSL for generating local secrets
 
-## Install
+## Configure
 
-From this directory:
+From backend:
 
-```bash
-npm install
+~~~bash
 cp .env.example .env
-```
+~~~
 
-Edit `.env` and set the exact paths for the local test-network certificates and identity.
+Generate independent random values:
 
-For the sample Org1 User1 identity, locate its private key with:
+~~~bash
+openssl rand -hex 32
+openssl rand -base64 32
+~~~
 
-```bash
-find ../../fabric-samples/test-network/organizations/peerOrganizations/org1.example.com/users/User1@org1.example.com/msp/keystore -type f
-```
+Put the first output in BLOCKSECURE_JWT_SECRET and the second in BLOCKSECURE_ENCRYPTION_KEY. Do not reuse either value. If the encryption key is lost, the server cannot decrypt stored user Fabric identities; keep a secure backup.
 
-Copy the resulting file path into `FABRIC_IDENTITY_PRIVATE_KEY_PATH`. By default, the smoke-test helper reuses that private key as the application signing key. To use the cryptography workstream's separate key, set `BLOCKSECURE_SIGNING_PRIVATE_KEY_PATH` to its local path and set `BLOCKSECURE_SIGNING_ALGORITHM` to the matching supported algorithm. Do not copy certificates or private keys into this repository. Never commit `.env`.
+Check the sample Fabric CA files and CLI:
 
-The example config connects to Org1's peer Gateway at `localhost:7051`, using `Org1MSP`, channel `mychannel`, and chaincode `blocksecure`.
+~~~bash
+ls -l ../../fabric-samples/bin/fabric-ca-client
+ls -l ../../fabric-samples/test-network/organizations/fabric-ca/org1/tls-cert.pem
+~~~
 
-## Start
+The sample .env.example assumes the Fabric test-network Org1 CA uses https://localhost:7054, CA name ca-org1, bootstrap registrar admin, and affiliation org1.department1. Verify these settings against your local Fabric CA configuration. Never use sample admin credentials outside a disposable local test network.
 
-```bash
+FABRIC_TLS_CERT_PATH must point to the peer Gateway TLS CA certificate. The app uses the per-account certificate/key instead of the old single static FABRIC_IDENTITY_CERT_PATH and FABRIC_IDENTITY_PRIVATE_KEY_PATH.
+
+## Install and start
+
+~~~bash
+npm install
+npm test
 npm start
-```
+~~~
 
-The API listens on `http://127.0.0.1:3000` by default. Set `HOST=0.0.0.0` only when you deliberately need access from another machine and have secured the service.
+The API listens on http://127.0.0.1:3000.
+
+## Frontend
+
+The static frontend uses the API at http://127.0.0.1:3000 by default. From frontend:
+
+~~~bash
+python3 -m http.server 5500
+~~~
+
+Open http://localhost:5500. Use Create an account for each distinct user. Each signup provisions a new Fabric CA identity and a separate browser application signing key. Returning users log in with the same username/password and unlock their encrypted browser key.
 
 ## API
 
-### Get an identity-bound signing-key challenge
+Public:
+- GET /health
+- POST /api/auth/register with username and password
+- POST /api/auth/login with username and password
 
-`POST /api/signing-key/challenge`
+Authenticated with Authorization: Bearer token:
+- GET /api/auth/me — current application and Fabric identity metadata
+- GET /api/users — account directory (no credentials or private keys)
+- POST /api/signing-key/challenge
+- POST /api/signing-key
+- GET /api/signing-key
+- POST /api/messages
+- GET /api/messages — only messages sent by or addressed to the authenticated account
+- GET /api/messages/:messageId — only sender or recipient may read the record
+- GET /api/messages/:messageId/verify?hash=sha256 — only sender or recipient may verify the record
 
-Request body:
+## Chaincode upgrade
 
-```json
-{
-  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\\n...\\n-----END PUBLIC KEY-----",
-  "signatureAlgorithm": "ECDSA-SHA256"
-}
-```
+This branch adds the read-only GetMyIdentity transaction. If blocksecure is currently committed at version 2.0, sequence 2, deploy the updated source as version 2.1, sequence 3. Do not reset the network or delete the ledger:
 
-The chaincode creates a challenge bound to the authenticated submitter's Fabric ID, MSP, key fingerprint, and selected algorithm.
+~~~bash
+cd ~/BlockSecure/fabric-samples/test-network
+source scripts/envVar.sh
+./network.sh deployCC -ccn blocksecure -ccp ../../BlockSecure-GitHub/blocksecure-chaincode -ccl go -ccv 2.1 -ccs 3
+~~~
 
-### Register the signing key
+Adjust the chaincode path if your clone is elsewhere. Confirm the new definition is committed on mychannel before starting the updated backend.
 
-`POST /api/signing-key`
+## Local data and backup
 
-Request body:
+The server writes backend/data/users.json and a CA registrar MSP under backend/data/ca-admin-msp/. These are gitignored. The user database contains password hashes, X.509 certificates, and AES-256-GCM-encrypted Fabric private keys. Protect the directory with OS account permissions and make encrypted backups. The encryption key in .env is required to restore encrypted private keys.
 
-```json
-{
-  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\\n...\\n-----END PUBLIC KEY-----",
-  "signatureAlgorithm": "ECDSA-SHA256",
-  "proofSignature": "Base64 signature over SHA-256(challenge)"
-}
-```
-
-The caller must sign the challenge with the private key corresponding to `publicKeyPem`. The chaincode verifies proof of possession and permanently binds that application public key to the authenticated Fabric identity. Only one key can currently be registered per Fabric identity; key rotation is not implemented.
-
-### Read the caller's registered signing key
-
-`GET /api/signing-key`
-
-### Record a signed message digest
-
-`POST /api/messages`
-
-Request body:
-
-```json
-{
-  "messageId": "msg-0001",
-  "receiver": "Org2MSP::recipient",
-  "messageHash": "64-character SHA-256 hex digest",
-  "signature": "Base64 signature over SHA-256(message)"
-}
-```
-
-Supported algorithms are selected at key registration: `ECDSA-SHA256`, `RSA-PSS-SHA256`, `RSA-PKCS1V15-SHA256`, and `ED25519`. For ECDSA and RSA, sign the original message with SHA-256; for Ed25519, sign the 32 digest bytes. The chaincode looks up the key registered to the authenticated Fabric identity and verifies each message signature against it. The sender is derived from Fabric identity; clients cannot submit an arbitrary sender string.
-
-The plaintext message is not sent to the API or stored on the ledger. The client/cryptography component computes the digest and signature locally and sends only the digest and signature metadata.
-
-### Read one record
-
-`GET /api/messages/:messageId`
-
-### List records
-
-- `GET /api/messages`
-- `GET /api/messages?sender=<Fabric-client-identity-ID>`
-- `GET /api/messages?receiver=<receiver-id>`
-
-### Verify a digest against the ledger
-
-`GET /api/messages/:messageId/verify?hash=<sha256-hex>`
-
-### Health
-
-`GET /health`
-
-## Important identity model
-
-This starter service uses the single Fabric identity configured in `.env` for all submitted transactions. Therefore the chaincode attributes registrations and messages to that configured Fabric identity. The registered application signing key may be separate, and its ownership is proven by signing the identity-bound challenge. For per-user sender attribution, add application authentication and map each logged-in user to their own Fabric enrollment identity/Gateway session. Do not expose an Admin private key to the browser or commit it to source control.
-
-## End-to-end smoke test
-
-After the current message-ledger chaincode is deployed and the API is running, open a second terminal in this directory and run:
-
-```bash
-node scripts/send-test-message.js demo-001 "Org2MSP::recipient" "This plaintext is hashed locally and not sent to the API"
-```
-
-The helper performs these steps locally:
-1. Loads the configured application private key.
-2. Requests a signing-key challenge from the API.
-3. Registers its public key once by submitting a proof-of-possession signature.
-4. Hashes and signs the example message locally.
-5. Sends only the digest and signature to `POST /api/messages`.
-
-Use a new `messageId` each time because message records are immutable and duplicate IDs are rejected.
-
-You can then inspect the ledger record:
-
-```bash
-curl http://127.0.0.1:3000/api/messages/demo-001
-```
-
-And verify a digest:
-
-```bash
-curl "http://127.0.0.1:3000/api/messages/demo-001/verify?hash=<64-character-sha256-hex>"
-```
+The old shared User2@org1.example.com identity and its previously registered application signing key are not deleted or overwritten. New Option B accounts use newly enrolled Fabric identities, so their signing-key registrations are independent of that legacy identity. Existing legacy messages remain on the ledger; they are not migrated.
 
 ## Tests
 
-```bash
+~~~bash
 npm test
-```
+~~~
 
-The Node tests check API input validation. The Go tests cover hash parsing, supported signatures, signing-key registration proof, identity binding, message recording, and duplicate rejection. Run Go tests from `blocksecure-chaincode` with `go test ./...`.
+Run Go contract tests from blocksecure-chaincode:
 
-## Security / deployment notes
-
-- This is a local development integration starter, not a production-ready public API.
-- Add application authentication and authorization before exposing it beyond localhost.
-- Use HTTPS and secrets management in any shared deployment.
-- Keep plaintext message content off-chain; only message hashes and necessary metadata belong in the ledger.
-- A signing key is bound to a Fabric identity; use per-user Gateway sessions when multiple senders must be represented.
-- Key rotation, revocation, access-controlled message listing, and persistent off-chain message delivery are future work.
+~~~bash
+go test ./...
+go build ./...
+~~~
