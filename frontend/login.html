@@ -3,17 +3,32 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BlockSecure - Log in</title>
+  <title>BlockSecure — Account access</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body data-page="login">
   <main class="card login">
     <h1>BlockSecure</h1>
-    <p class="hint">Log in to send and receive signed messages on the blockchain.</p>
-    <label for="name">Your name</label>
-    <input id="name" type="text" placeholder="e.g. Hammal" autocomplete="off">
-    <button id="loginBtn">Log in</button>
-    <p id="status" class="status"></p>
+    <p class="hint">Secure, signed message integrity recorded on Hyperledger Fabric.</p>
+    <p class="hint">Each account receives its own Fabric identity and application signing key.</p>
+
+    <label for="username">Username</label>
+    <input id="username" type="text" placeholder="e.g. hammal" autocomplete="username" minlength="3" maxlength="32">
+
+    <label for="password">Password</label>
+    <input id="password" type="password" placeholder="At least 12 characters" autocomplete="current-password">
+
+    <div id="confirmPasswordWrap" hidden>
+      <label for="confirmPassword">Confirm password</label>
+      <input id="confirmPassword" type="password" placeholder="Enter password again" autocomplete="new-password">
+    </div>
+
+    <button id="loginBtn" type="button">Log in</button>
+    <button id="registerBtn" type="button" hidden>Create account</button>
+    <button id="toggleModeBtn" type="button" class="ghost">New to BlockSecure? Create an account</button>
+
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <p class="hint security-note">Your application private signing key is encrypted in this browser using your account password. The server stores each user's Fabric enrollment key encrypted at rest. Neither private key is written to the blockchain.</p>
   </main>
   <script src="config.js"></script>
   <script src="script.js"></script>
