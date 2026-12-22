@@ -1,8 +1,20 @@
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import { connectFabric } from "./src/fabric.js";
+import { provisionFabricIdentity } from "./src/fabric-ca.js";
+import { UserStore } from "./src/user-store.js";
+import {
+  createSessionToken,
+  decryptPrivateKey,
+  encryptPrivateKey,
+  hashPassword,
+  validateSecurityConfiguration,
+  verifyPassword,
+  verifySessionToken,
+} from "./src/security.js";
 import {
   validateRecordMessage,
   validateSigningKeyChallenge,
@@ -11,207 +23,344 @@ import {
 
 const app = express();
 const port = Number(process.env.PORT || 3000);
-const host = process.env.HOST || "0.0.0.0";
-const allowedOrigins = (process.env.CORS_ORIGIN || "").split(",").map((v) => v.trim()).filter(Boolean);
+const host = process.env.HOST || "127.0.0.1";
+const allowedOrigins = (process.env.CORS_ORIGIN || "http://localhost:5500,http://127.0.0.1:5500")
+  .split(",").map((value) => value.trim()).filter(Boolean);
 
 app.disable("x-powered-by");
 app.use(helmet());
-app.use(cors({ origin(origin, callback) { if (!origin || allowedOrigins.includes(origin)) return callback(null, true); return callback(new Error("Origin is not allowed by CORS.")); } }));
-app.use(express.json({ limit: "16kb", strict: true }));
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error("Origin is not allowed by CORS."));
+  },
+}));
+app.use(express.json({ limit: "24kb", strict: true }));
 
-let fabric;
+const userStore = new UserStore();
+const pendingUsernames = new Set();
+const authWindows = new Map();
 
 function decodeResult(result) {
   const text = Buffer.from(result).toString("utf8");
   if (text.length === 0) return null;
+  try { return JSON.parse(text); } catch { return text; }
+}
+
+function publicUser(user) {
+  return { id: user.id, username: user.username };
+}
+
+function authRateLimit(request, response, next) {
+  const key = request.ip || request.socket.remoteAddress || "unknown";
+  const now = Date.now();
+  const window = authWindows.get(key);
+  if (!window || now - window.startedAt > 60_000) {
+    authWindows.set(key, { startedAt: now, count: 1 });
+    return next();
+  }
+  window.count += 1;
+  if (window.count > 12) return response.status(429).json({ error: "Too many account attempts. Try again in one minute." });
+  return next();
+}
+
+function requireAuth(request, response, next) {
+  const header = request.headers.authorization || "";
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  const claims = match ? verifySessionToken(match[1]) : null;
+  if (!claims) return response.status(401).json({ error: "Please log in again." });
+  const user = userStore.getById(claims.sub);
+  if (!user) return response.status(401).json({ error: "Account not found. Please register again." });
+  request.user = user;
+  return next();
+}
+
+async function withUserContract(user, operation) {
+  const privateKeyPem = decryptPrivateKey(user.encryptedFabricPrivateKey);
+  const connection = connectFabric({
+    mspId: user.fabricMspId,
+    certificatePem: user.fabricCertificatePem,
+    privateKeyPem,
+  });
   try {
-    return JSON.parse(text);
-  } catch {
-    return text;
+    return await operation(connection.contract);
+  } finally {
+    connection.close();
   }
 }
 
-function getContract() {
-  if (!fabric) throw new Error("Fabric Gateway is not connected.");
-  return fabric.contract;
+async function getIdentityForUser(user, contract) {
+  const result = await contract.evaluateTransaction("GetMyIdentity");
+  const identity = decodeResult(result);
+  if (!identity?.sender || !identity?.senderMspId) {
+    throw new Error("Fabric did not return the authenticated user identity.");
+  }
+  if (user.fabricIdentityId !== identity.sender) {
+    await userStore.update({ ...user, fabricIdentityId: identity.sender });
+    user.fabricIdentityId = identity.sender;
+  }
+  return identity;
 }
 
 app.get("/health", (_request, response) => {
   response.json({
-    status: fabric ? "ok" : "disconnected",
+    status: "ok",
     service: "blocksecure-api",
     channel: process.env.FABRIC_CHANNEL || "mychannel",
     chaincode: process.env.FABRIC_CHAINCODE || "blocksecure",
+    authentication: "username-password",
+    fabricIdentityMode: "one-enrolled-identity-per-user",
   });
 });
 
-
-// Prepare a proof-of-possession challenge bound to the caller's Fabric identity.
-app.post("/api/signing-key/challenge", async (request, response) => {
-  const errors = validateSigningKeyChallenge(request.body);
-  if (errors.length) {
-    return response.status(400).json({ error: "Invalid request", details: errors });
+// Account creation provisions an independent Fabric CA identity for each account.
+app.post("/api/auth/register", authRateLimit, async (request, response) => {
+  const username = typeof request.body?.username === "string" ? request.body.username.trim() : "";
+  const normalizedUsername = username.toLowerCase();
+  const password = request.body?.password;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}$/.test(username)) {
+    return response.status(400).json({ error: "Username must be 3-32 characters and use letters, numbers, dots, underscores, or hyphens." });
   }
+  if (typeof password !== "string" || password.length < 12 || password.length > 128) {
+    return response.status(400).json({ error: "Password must contain between 12 and 128 characters." });
+  }
+  if (userStore.getByUsername(normalizedUsername) || pendingUsernames.has(normalizedUsername)) {
+    return response.status(409).json({ error: "That username is already registered." });
+  }
+
+  pendingUsernames.add(normalizedUsername);
   try {
-    const challenge = await getContract().evaluateTransaction(
-      "GetSigningKeyChallenge",
-      request.body.publicKeyPem,
-      request.body.signatureAlgorithm.trim().toUpperCase(),
-    );
-    return response.json({ challenge: decodeResult(challenge) });
+    const fabricIdentity = await provisionFabricIdentity();
+    const connection = connectFabric({
+      mspId: fabricIdentity.mspId,
+      certificatePem: fabricIdentity.certificatePem,
+      privateKeyPem: fabricIdentity.privateKeyPem,
+    });
+    let fabricIdentityId;
+    try {
+      const identityResult = await connection.contract.evaluateTransaction("GetMyIdentity");
+      fabricIdentityId = decodeResult(identityResult)?.sender;
+    } finally {
+      connection.close();
+    }
+    if (!fabricIdentityId) throw new Error("Fabric did not return the new enrollment identity.");
+
+    const passwordRecord = await hashPassword(password);
+    const user = {
+      id: randomUUID(),
+      username,
+      normalizedUsername,
+      passwordSalt: passwordRecord.salt,
+      passwordHash: passwordRecord.hash,
+      fabricEnrollmentId: fabricIdentity.enrollmentId,
+      fabricMspId: fabricIdentity.mspId,
+      fabricCertificatePem: fabricIdentity.certificatePem,
+      encryptedFabricPrivateKey: encryptPrivateKey(fabricIdentity.privateKeyPem),
+      fabricIdentityId,
+      createdAt: new Date().toISOString(),
+    };
+    await userStore.create(user);
+    return response.status(201).json({
+      token: createSessionToken(user),
+      user: publicUser(user),
+      message: "Account created and a unique Fabric identity was enrolled.",
+    });
   } catch (error) {
-    console.error("Signing-key challenge failed:", String(error?.message || ""));
-    return response.status(502).json({ error: "Unable to create a signing-key challenge." });
+    if (error.code === "USERNAME_EXISTS") return response.status(409).json({ error: "That username is already registered." });
+    console.error("Account registration failed:", String(error?.message || "Unknown error"));
+    return response.status(503).json({ error: "Account provisioning failed. Check the Fabric CA setup and try again." });
+  } finally {
+    pendingUsernames.delete(normalizedUsername);
   }
 });
 
-// Register the caller's application key after its owner signs the identity-bound challenge.
-app.post("/api/signing-key", async (request, response) => {
-  const errors = validateSigningKeyRegistration(request.body);
-  if (errors.length) {
-    return response.status(400).json({ error: "Invalid request", details: errors });
+app.post("/api/auth/login", authRateLimit, async (request, response) => {
+  const username = typeof request.body?.username === "string" ? request.body.username.trim() : "";
+  const password = request.body?.password;
+  if (!username || typeof password !== "string") {
+    return response.status(400).json({ error: "Username and password are required." });
   }
+  const user = userStore.getByUsername(username);
+  if (!user || !(await verifyPassword(password, user.passwordSalt, user.passwordHash))) {
+    return response.status(401).json({ error: "Incorrect username or password." });
+  }
+  return response.json({ token: createSessionToken(user), user: publicUser(user) });
+});
+
+app.get("/api/auth/me", requireAuth, async (request, response) => {
+  try {
+    const identity = await withUserContract(request.user, (contract) => getIdentityForUser(request.user, contract));
+    return response.json({ user: publicUser(request.user), fabricIdentity: identity });
+  } catch (error) {
+    console.error("Authenticated identity lookup failed:", String(error?.message || ""));
+    return response.status(502).json({ error: "Unable to verify the authenticated Fabric identity." });
+  }
+});
+
+app.get("/api/users", requireAuth, (_request, response) => {
+  response.json(userStore.listPublic());
+});
+
+// All signing-key operations use the Fabric identity belonging to the logged-in account.
+app.post("/api/signing-key/challenge", requireAuth, async (request, response) => {
+  const errors = validateSigningKeyChallenge(request.body);
+  if (errors.length) return response.status(400).json({ error: "Invalid request", details: errors });
+  try {
+    const challenge = await withUserContract(request.user, (contract) => contract.evaluateTransaction(
+      "GetSigningKeyChallenge",
+      request.body.publicKeyPem,
+      request.body.signatureAlgorithm.trim().toUpperCase(),
+    ));
+    return response.json({ challenge: decodeResult(challenge) });
+  } catch (error) {
+    console.error("Signing-key challenge failed:", String(error?.message || ""));
+    return response.status(502).json({ error: "Unable to create a signing-key challenge for this account." });
+  }
+});
+
+app.post("/api/signing-key", requireAuth, async (request, response) => {
+  const errors = validateSigningKeyRegistration(request.body);
+  if (errors.length) return response.status(400).json({ error: "Invalid request", details: errors });
   const { publicKeyPem, signatureAlgorithm, proofSignature } = request.body;
   try {
-    await getContract().submitTransaction(
+    await withUserContract(request.user, (contract) => contract.submitTransaction(
       "RegisterSigningKey",
       publicKeyPem,
       signatureAlgorithm.trim().toUpperCase(),
       proofSignature.trim(),
-    );
-    return response.status(201).json({ message: "Signing key registered to the authenticated Fabric identity." });
+    ));
+    return response.status(201).json({ message: "Signing key registered to this user's Fabric identity." });
   } catch (error) {
     const detail = String(error?.message || "");
     if (detail.includes("already registered")) {
-      return response.status(409).json({ error: "A signing key is already registered for this Fabric identity." });
+      return response.status(409).json({ error: "A signing key is already registered for this account. Restore its encrypted browser key backup to continue." });
     }
     console.error("RegisterSigningKey transaction failed:", detail);
     return response.status(502).json({ error: "Signing-key registration failed." });
   }
 });
 
-app.get("/api/signing-key", async (_request, response) => {
+app.get("/api/signing-key", requireAuth, async (request, response) => {
   try {
-    const result = await getContract().evaluateTransaction("GetSigningKey");
+    const result = await withUserContract(request.user, (contract) => contract.evaluateTransaction("GetSigningKey"));
     return response.json(decodeResult(result));
   } catch (error) {
     const detail = String(error?.message || "");
     if (detail.includes("no signing key is registered")) {
-      return response.status(404).json({ error: "No signing key is registered for this Fabric identity." });
+      return response.status(404).json({ error: "No signing key is registered for this account yet." });
     }
     console.error("GetSigningKey query failed:", detail);
-    return response.status(502).json({ error: "Unable to read the registered signing key." });
+    return response.status(502).json({ error: "Unable to read this account's registered signing key." });
   }
 });
 
-// Accepts only digest/signature metadata. Message plaintext is never sent to the ledger.
-app.post("/api/messages", async (request, response) => {
+app.post("/api/messages", requireAuth, async (request, response) => {
   const errors = validateRecordMessage(request.body);
-  if (errors.length) {
-    return response.status(400).json({ error: "Invalid request", details: errors });
-  }
-
+  if (errors.length) return response.status(400).json({ error: "Invalid request", details: errors });
   const { messageId, receiver, messageHash, signature } = request.body;
+  if (!userStore.getById(receiver.trim())) {
+    return response.status(404).json({ error: "The selected recipient account does not exist." });
+  }
   try {
-    await getContract().submitTransaction(
+    await withUserContract(request.user, (contract) => contract.submitTransaction(
       "RecordMessage",
       messageId.trim(),
       receiver.trim(),
       messageHash.trim().toLowerCase(),
       signature.trim(),
-    );
-
+    ));
     return response.status(201).json({
       message: "Signed message metadata committed to the BlockSecure ledger.",
       messageId: messageId.trim(),
     });
   } catch (error) {
     const detail = String(error?.message || "");
-    if (detail.includes("already exists")) {
-      return response.status(409).json({ error: "A message with this messageId already exists." });
-    }
+    if (detail.includes("already exists")) return response.status(409).json({ error: "A message with this messageId already exists." });
+    if (detail.includes("no signing key is registered")) return response.status(409).json({ error: "Register this account's signing key before sending messages." });
     console.error("RecordMessage transaction failed:", detail);
     return response.status(502).json({ error: "The blockchain transaction failed." });
   }
 });
 
-app.get("/api/messages", async (request, response) => {
-  const sender = typeof request.query.sender === "string" ? request.query.sender.trim() : "";
-  const receiver = typeof request.query.receiver === "string" ? request.query.receiver.trim() : "";
-
-  if (sender && receiver) {
-    return response.status(400).json({ error: "Filter by sender or receiver, not both." });
-  }
-
+app.get("/api/messages", requireAuth, async (request, response) => {
   try {
-    let result;
-    if (sender) {
-      result = await getContract().evaluateTransaction("GetMessagesBySender", sender);
-    } else if (receiver) {
-      result = await getContract().evaluateTransaction("GetMessagesByReceiver", receiver);
-    } else {
-      result = await getContract().evaluateTransaction("GetAllMessages");
-    }
-    return response.json(decodeResult(result) ?? []);
+    const records = await withUserContract(request.user, async (contract) => {
+      const identity = await getIdentityForUser(request.user, contract);
+      const result = await contract.evaluateTransaction("GetAllMessages");
+      const all = decodeResult(result) || [];
+      return all.filter((record) => record.sender === identity.sender || record.receiver === request.user.id);
+    });
+    return response.json(records);
   } catch (error) {
     console.error("Message query failed:", String(error?.message || ""));
-    return response.status(502).json({ error: "Unable to query message records from the ledger." });
+    return response.status(502).json({ error: "Unable to query this account's message records." });
   }
 });
 
-app.get("/api/messages/:messageId", async (request, response) => {
+app.get("/api/messages/:messageId", requireAuth, async (request, response) => {
   try {
-    const result = await getContract().evaluateTransaction("ReadMessage", request.params.messageId);
-    return response.json(decodeResult(result));
+    const record = await withUserContract(request.user, async (contract) => {
+      const identity = await getIdentityForUser(request.user, contract);
+      const result = await contract.evaluateTransaction("ReadMessage", request.params.messageId);
+      const value = decodeResult(result);
+      if (value.sender !== identity.sender && value.receiver !== request.user.id) {
+        const error = new Error("Message not found.");
+        error.code = "NOT_FOUND";
+        throw error;
+      }
+      return value;
+    });
+    return response.json(record);
   } catch (error) {
-    const detail = String(error?.message || "");
-    if (detail.includes("does not exist")) {
+    if (error.code === "NOT_FOUND" || String(error?.message || "").includes("does not exist")) {
       return response.status(404).json({ error: "Message record not found." });
     }
-    console.error("ReadMessage query failed:", detail);
-    return response.status(502).json({ error: "Unable to read the message record." });
+    console.error("ReadMessage query failed:", String(error?.message || ""));
+    return response.status(502).json({ error: "Unable to read this message record." });
   }
 });
 
-app.get("/api/messages/:messageId/verify", async (request, response) => {
+app.get("/api/messages/:messageId/verify", requireAuth, async (request, response) => {
   const submittedHash = request.query.hash;
   if (typeof submittedHash !== "string" || !/^[a-fA-F0-9]{64}$/.test(submittedHash)) {
     return response.status(400).json({ error: "Supply hash as a 64-character SHA-256 hex digest." });
   }
-
   try {
-    const result = await getContract().evaluateTransaction(
-      "VerifyMessageHash",
-      request.params.messageId,
-      submittedHash.toLowerCase(),
-    );
-    return response.json({ messageId: request.params.messageId, valid: decodeResult(result) === true });
+    const valid = await withUserContract(request.user, async (contract) => {
+      const identity = await getIdentityForUser(request.user, contract);
+      const read = await contract.evaluateTransaction("ReadMessage", request.params.messageId);
+      const record = decodeResult(read);
+      if (record.sender !== identity.sender && record.receiver !== request.user.id) {
+        const error = new Error("Message not found.");
+        error.code = "NOT_FOUND";
+        throw error;
+      }
+      const result = await contract.evaluateTransaction("VerifyMessageHash", request.params.messageId, submittedHash.toLowerCase());
+      return decodeResult(result) === true;
+    });
+    return response.json({ messageId: request.params.messageId, valid });
   } catch (error) {
-    const detail = String(error?.message || "");
-    if (detail.includes("does not exist")) {
+    if (error.code === "NOT_FOUND" || String(error?.message || "").includes("does not exist")) {
       return response.status(404).json({ error: "Message record not found." });
     }
-    console.error("VerifyMessageHash query failed:", detail);
+    console.error("VerifyMessageHash query failed:", String(error?.message || ""));
     return response.status(502).json({ error: "Unable to verify the message hash." });
   }
 });
 
 app.use((error, _request, response, _next) => {
-  if (error?.type === "entity.parse.failed") {
-    return response.status(400).json({ error: "Request body contains invalid JSON." });
-  }
-  if (error?.type === "entity.too.large") {
-    return response.status(413).json({ error: "Request body is too large." });
-  }
+  if (error?.type === "entity.parse.failed") return response.status(400).json({ error: "Request body contains invalid JSON." });
+  if (error?.type === "entity.too.large") return response.status(413).json({ error: "Request body is too large." });
   console.error("Unhandled API error:", String(error?.message || error));
   return response.status(500).json({ error: "Internal server error." });
 });
 
 let server;
 try {
-  fabric = connectFabric();
+  validateSecurityConfiguration();
+  await userStore.initialize();
   server = app.listen(port, host, () => {
-    console.log(`BlockSecure API listening on http://${host}:${port}`);
+    console.log("BlockSecure multi-user API listening on http://" + host + ":" + port);
   });
 } catch (error) {
   console.error("Unable to start BlockSecure API:", error.message);
@@ -220,8 +369,6 @@ try {
 
 function shutdown() {
   server?.close();
-  fabric?.close();
 }
-
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
