@@ -331,9 +331,15 @@ app.get("/api/messages", requireAuth, async (request, response) => {
   try {
     const records = await withUserContract(request.user, async (contract) => {
       const identity = await getIdentityForUser(request.user, contract);
-      const result = await contract.evaluateTransaction("GetAllMessages");
-      const all = decodeResult(result) || [];
-      return all.filter((record) => record.sender === identity.sender || record.receiver === request.user.id);
+      const [sentResult, receivedResult] = await Promise.all([
+        contract.evaluateTransaction("GetMessagesBySender", identity.sender),
+        contract.evaluateTransaction("GetMessagesByReceiver", request.user.id),
+      ]);
+      const sent = decodeResult(sentResult) || [];
+      const received = decodeResult(receivedResult) || [];
+      const unique = new Map();
+      for (const record of [...sent, ...received]) unique.set(record.messageId, record);
+      return [...unique.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt));
     });
     return response.json(records);
   } catch (error) {
