@@ -53,7 +53,7 @@ The current Option B backend is a single-server local-coursework prototype. It u
 
 For production, use a transactional database, managed secrets/KMS or HSM for key encryption and CA administration, a dedicated identity provisioning service, HTTPS, robust rate limiting, account recovery, certificate revocation, key rotation, and external audit logging. The Fabric CA CLI is used for identity provisioning; transaction operations use the Fabric Gateway Node client.
 
-The user's browser application private key is persisted only as a password-encrypted blob. A temporary decrypted copy is held in session storage for the active tab and cleared when the tab closes. If the encrypted browser key backup is lost, the existing on-chain key cannot be reconstructed from its public key; an authorized recovery/rotation process is required.
+The user's browser application private key is persisted only as a password-encrypted blob, synchronized as opaque ciphertext to the user's account record. The backend validates that the supplied public-key fingerprint matches Fabric but cannot decrypt the application-key backup. A temporary decrypted copy is held in session storage for the active tab and cleared when the tab closes. If both browser and server-side encrypted backups are lost, the existing on-chain key cannot be reconstructed from its public key; an authorized recovery/rotation process is required.
 
 ## Repository structure
 
