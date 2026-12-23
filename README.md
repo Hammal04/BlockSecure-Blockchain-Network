@@ -26,8 +26,9 @@ This replaces the old single-identity architecture, in which every browser share
 3. The backend encrypts the user's Fabric private key at rest and stores the account record locally. The registrar credential remains server-side.
 4. The browser generates a unique RSA application key pair for that account and encrypts its private JWK with the account password.
 5. The browser proves possession of its application private key. The chaincode binds the public key to that account's authenticated Fabric identity.
-6. The browser hashes and signs the message locally. The backend submits only the digest and signature metadata through that user's Fabric Gateway session.
-7. The chaincode derives the sender from the transaction certificate, verifies the signature using the registered application public key, and stores the immutable message metadata.
+6. The browser encrypts message content with AES-256-GCM, wraps the AES key for the sender and recipient using separate RSA-OAEP-256 message-encryption public keys, and signs the plaintext with the account's application signing key.
+7. The backend stores only the encrypted delivery envelope off-chain and submits the plaintext SHA-256 digest and signature metadata through that user's Fabric Gateway session.
+8. The chaincode derives the sender from the transaction certificate, verifies the signature using the registered application public key, and stores the immutable message-integrity metadata. The sender and recipient decrypt the off-chain ciphertext in their own browsers.
 
 ## Smart contract transactions
 
@@ -53,7 +54,7 @@ The current Option B backend is a single-server local-coursework prototype. It u
 
 For production, use a transactional database, managed secrets/KMS or HSM for key encryption and CA administration, a dedicated identity provisioning service, HTTPS, robust rate limiting, account recovery, certificate revocation, key rotation, and external audit logging. The Fabric CA CLI is used for identity provisioning; transaction operations use the Fabric Gateway Node client.
 
-The user's browser application private key is persisted only as a password-encrypted blob, synchronized as opaque ciphertext to the user's account record. The backend validates that the supplied public-key fingerprint matches Fabric but cannot decrypt the application-key backup. A temporary decrypted copy is held in session storage for the active tab and cleared when the tab closes. If both browser and server-side encrypted backups are lost, the existing on-chain key cannot be reconstructed from its public key; an authorized recovery/rotation process is required.
+The user's browser application signing private key and separate message-encryption private key are persisted only as password-encrypted blobs, synchronized as opaque ciphertext to the user's account record. The backend cannot decrypt either backup. A temporary decrypted copy is held in session storage for the active tab and cleared when the tab closes. Message content is encrypted in the browser with AES-256-GCM; the AES key is wrapped for both sender and recipient using RSA-OAEP-256. The backend stores the encrypted envelope off-chain while Fabric stores only its digest and signature proof. If both browser and server-side encrypted backups are lost, the existing on-chain key cannot be reconstructed from its public key; an authorized recovery/rotation process is required.
 
 ## Repository structure
 
@@ -73,6 +74,7 @@ BlockSecure-Blockchain-Network/
 │   └── src/
 │       ├── fabric.js
 │       ├── fabric-ca.js
+│       ├── message-store.js
 │       ├── security.js
 │       ├── user-store.js
 │       ├── validation.js
