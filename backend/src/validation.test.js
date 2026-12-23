@@ -4,6 +4,8 @@ import {
   isValidMessageId,
   isValidSha256,
   isValidBase64,
+  validateMessageDelivery,
+  validateMessageEncryptionKeyRegistration,
   validateRecordMessage,
   validateSigningKeyChallenge,
   validateSigningKeyRegistration,
@@ -44,13 +46,31 @@ test("validates password-encrypted application signing-key backups", () => {
   assert.notDeepEqual(validateEncryptedSigningKeyBackup({ ...backup, iv: "bad" }), []);
 });
 
-test("accepts a valid RecordMessage request", () => {
+const validDelivery = {
+  version: 1,
+  algorithm: "RSA-OAEP-256+A256GCM",
+  iv: Buffer.alloc(12, 1).toString("base64"),
+  ciphertext: Buffer.alloc(17, 2).toString("base64"),
+  wrappedKeys: {
+    "sender-01": Buffer.alloc(256, 3).toString("base64"),
+    "receiver-01": Buffer.alloc(256, 4).toString("base64"),
+  },
+};
+
+test("validates encrypted message delivery for exactly the sender and recipient", () => {
+  assert.deepEqual(validateMessageDelivery(validDelivery, ["sender-01", "receiver-01"]), []);
+  assert.notDeepEqual(validateMessageDelivery(validDelivery, ["sender-01", "other-user"]), []);
+  assert.notDeepEqual(validateMessageDelivery({ ...validDelivery, iv: "bad" }), []);
+});
+
+test("accepts a valid encrypted RecordMessage request", () => {
   const errors = validateRecordMessage({
     messageId: "message_01",
     receiver: "receiver-01",
     messageHash: "a".repeat(64),
     signature: Buffer.from("signature").toString("base64"),
-  });
+    delivery: validDelivery,
+  }, ["sender-01", "receiver-01"]);
   assert.deepEqual(errors, []);
 });
 
@@ -61,7 +81,25 @@ test("rejects invalid RecordMessage input", () => {
     messageHash: "invalid",
     signature: "???",
   });
-  assert.equal(errors.length, 4);
+  assert.equal(errors.length, 5);
+});
+
+test("validates a password-encrypted message-encryption key registration", () => {
+  const backup = {
+    version: 1,
+    kdf: "PBKDF2-SHA256",
+    iterations: 310000,
+    cipher: "AES-256-GCM",
+    salt: Buffer.alloc(16, 1).toString("base64"),
+    iv: Buffer.alloc(12, 2).toString("base64"),
+    ciphertext: Buffer.alloc(64, 3).toString("base64"),
+  };
+  assert.deepEqual(validateMessageEncryptionKeyRegistration({
+    publicKeyPem,
+    publicKeySha256: "a".repeat(64),
+    proofSignature: Buffer.from("proof").toString("base64"),
+    backup,
+  }), []);
 });
 
 test("validates signing-key challenge requests", () => {
