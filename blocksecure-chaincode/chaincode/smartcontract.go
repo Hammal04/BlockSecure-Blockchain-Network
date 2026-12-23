@@ -44,6 +44,22 @@ type SigningKeyRecord struct {
 	TransactionID      string `json:"transactionId"`
 }
 
+// FabricIdentityRecord exposes only public metadata for the authenticated caller.
+type FabricIdentityRecord struct {
+	Sender      string `json:"sender"`
+	SenderMSPID string `json:"senderMspId"`
+}
+
+// GetMyIdentity returns the Fabric identity derived from the transaction
+// certificate. It never accepts a client-supplied sender identifier.
+func (s *SmartContract) GetMyIdentity(ctx contractapi.TransactionContextInterface) (*FabricIdentityRecord, error) {
+	senderID, mspID, err := getSubmittingIdentity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &FabricIdentityRecord{Sender: senderID, SenderMSPID: mspID}, nil
+}
+
 // MessageRecord is the immutable on-chain message-integrity record.
 // No message plaintext or private key is stored here.
 type MessageRecord struct {

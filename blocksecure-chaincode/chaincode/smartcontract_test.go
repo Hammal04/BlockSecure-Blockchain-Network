@@ -66,6 +66,17 @@ func makeRegisteredKey(t *testing.T, privateKey *ecdsa.PrivateKey, publicKeyPEM 
 	}
 }
 
+func TestGetMyIdentityUsesAuthenticatedFabricCertificate(t *testing.T) {
+	identity := testClientIdentity{id: "x509::/OU=client/CN=alice", msp: "Org1MSP"}
+	ctx := &mocks.TransactionContext{}
+	ctx.GetClientIdentityReturns(identity)
+
+	actual, err := (&SmartContract{}).GetMyIdentity(ctx)
+	require.NoError(t, err)
+	require.Equal(t, identity.id, actual.Sender)
+	require.Equal(t, identity.msp, actual.SenderMSPID)
+}
+
 func TestParseSHA256Hash(t *testing.T) {
 	digest := sha256.Sum256([]byte("BlockSecure test"))
 	parsed, normalized, err := parseSHA256Hash(hex.EncodeToString(digest[:]))

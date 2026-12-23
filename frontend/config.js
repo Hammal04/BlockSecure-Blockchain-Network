@@ -1,3 +1,2 @@
-// Set this to the public HTTPS URL of your deployed BlockSecure API.
-// Example: window.BLOCKSECURE_API_URL = "https://your-api.example.com";
-window.BLOCKSECURE_API_URL = "";
+// Local development API. For deployment, replace this with your HTTPS API URL.
+window.BLOCKSECURE_API_URL = "http://127.0.0.1:3000";

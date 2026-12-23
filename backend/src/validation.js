@@ -66,6 +66,29 @@ export function validateSigningKeyChallenge(body) {
   return errors;
 }
 
+export function validateEncryptedSigningKeyBackup(backup) {
+  if (!backup || typeof backup !== "object" || Array.isArray(backup)) return ["backup must be an object."];
+  if (backup.version !== 1 || backup.kdf !== "PBKDF2-SHA256" || backup.cipher !== "AES-256-GCM") {
+    return ["backup uses an unsupported encryption format."];
+  }
+  if (backup.iterations !== 310000) return ["backup uses an unsupported PBKDF2 work factor."];
+  const base64 = (value) => typeof value === "string"
+    && value.length > 0
+    && value.length <= 24000
+    && value.length % 4 === 0
+    && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value);
+  if (!base64(backup.salt) || Buffer.from(backup.salt, "base64").length !== 16) {
+    return ["backup salt must be a Base64-encoded 16-byte value."];
+  }
+  if (!base64(backup.iv) || Buffer.from(backup.iv, "base64").length !== 12) {
+    return ["backup IV must be a Base64-encoded 12-byte value."];
+  }
+  if (!base64(backup.ciphertext) || Buffer.from(backup.ciphertext, "base64").length < 32) {
+    return ["backup ciphertext is invalid."];
+  }
+  return [];
+}
+
 export function validateRecordMessage(body) {
   const errors = [];
 
