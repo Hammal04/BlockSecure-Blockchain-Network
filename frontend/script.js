@@ -6,11 +6,14 @@ const PBKDF2_ITERATIONS = 310000;
 const $ = (id) => document.getElementById(id);
 const enc = (value) => new TextEncoder().encode(value);
 const toB64 = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)));
+const fromB64 = (value) => Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
 const normPem = (value) => value.replace(/\s/g, "");
 
 let registerMode = false;
 let activeUser = null;
 let activeSigningKey = null;
+let activeMessageEncryptionKey = null;
+let activeMessageEncryptionPublicPem = null;
 let userDirectory = [];
 
 function setStatus(message, type = "") {
@@ -143,6 +146,219 @@ async function createAccountSigningKey(password) {
   const encryptedBundle = await encryptPrivateJwk(privateJwk, password);
   await importApplicationSigningKey(privateJwk);
   return { privateJwk, publicPem, encryptedBundle };
+}
+
+async function publicPemFromMessageEncryptionPrivateJwk(privateJwk) {
+  const publicJwk = {
+    kty: privateJwk.kty,
+    n: privateJwk.n,
+    e: privateJwk.e,
+    alg: "RSA-OAEP-256",
+    ext: true,
+    key_ops: ["encrypt"],
+  };
+  const publicKey = await crypto.subtle.importKey(
+    "jwk", publicJwk,
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    true,
+    ["encrypt"],
+  );
+  const spki = await crypto.subtle.exportKey("spki", publicKey);
+  const lines = (toB64(spki).match(/.{1,64}/g) || []);
+  return "-----BEGIN PUBLIC KEY-----\n" + lines.join("\n") + "\n-----END PUBLIC KEY-----";
+}
+
+async function importMessageEncryptionPrivateJwk(privateJwk) {
+  activeMessageEncryptionKey = await crypto.subtle.importKey(
+    "jwk", privateJwk,
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    false,
+    ["decrypt"],
+  );
+  sessionStorage.setItem("bs_active_message_encryption_private_jwk", JSON.stringify(privateJwk));
+}
+
+async function createMessageEncryptionKey(password) {
+  const pair = await crypto.subtle.generateKey(
+    {
+      name: "RSA-OAEP",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["encrypt", "decrypt"],
+  );
+  const privateJwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+  const publicKeyPem = await publicPemFromMessageEncryptionPrivateJwk(privateJwk);
+  const backup = await encryptPrivateJwk(privateJwk, password);
+  await importMessageEncryptionPrivateJwk(privateJwk);
+  return { privateJwk, publicKeyPem, backup };
+}
+
+async function ensureMessageEncryptionKey(password) {
+  const localBundleValue = localStorage.getItem(storageKey("message-encryption-private-key-encrypted", activeUser.id));
+  const localPublicPem = localStorage.getItem(storageKey("message-encryption-public-key", activeUser.id));
+  let remote = null;
+  try {
+    remote = await api("/api/account/message-encryption-key");
+  } catch (error) {
+    if (error.status !== 404) throw error;
+  }
+
+  const candidates = [];
+  const candidateErrors = [];
+  if (localBundleValue) {
+    try {
+      candidates.push({ source: "this browser", bundle: JSON.parse(localBundleValue), expectedPem: localPublicPem });
+    } catch {
+      candidateErrors.push("this browser has an unreadable encrypted message-key backup");
+    }
+  }
+  if (remote?.backup) {
+    candidates.push({
+      source: "account backup",
+      bundle: remote.backup,
+      expectedFingerprint: remote.publicKeySha256 || null,
+    });
+  }
+
+  let selected = null;
+  for (const candidate of candidates) {
+    try {
+      const privateJwk = await decryptPrivateJwk(candidate.bundle, password);
+      const publicKeyPem = await publicPemFromMessageEncryptionPrivateJwk(privateJwk);
+      const fingerprint = await fingerprintPublicPem(publicKeyPem);
+      if (candidate.expectedPem && normPem(candidate.expectedPem) !== normPem(publicKeyPem)) {
+        throw new Error("The browser's saved message-encryption public key does not match its private key.");
+      }
+      if (candidate.expectedFingerprint && candidate.expectedFingerprint.toLowerCase() !== fingerprint) {
+        throw new Error("The account backup fingerprint does not match its encrypted private key.");
+      }
+      if (remote?.publicKeySha256 && remote.publicKeySha256.toLowerCase() !== fingerprint) {
+        candidateErrors.push(candidate.source + " does not match the message-encryption key registered to this account");
+        continue;
+      }
+      if (remote?.publicKeyPem && normPem(remote.publicKeyPem) !== normPem(publicKeyPem)) {
+        candidateErrors.push(candidate.source + " does not match the message-encryption key registered to this account");
+        continue;
+      }
+      selected = { bundle: candidate.bundle, privateJwk, publicKeyPem, fingerprint };
+      break;
+    } catch (error) {
+      candidateErrors.push(candidate.source + ": " + error.message);
+    }
+  }
+
+  if (!selected && remote?.publicKeyPem) {
+    throw new Error(
+      "This account already has a message-encryption key, but its encrypted private-key backup could not be unlocked. Restore the original backup; the key will not be replaced automatically."
+      + (candidateErrors.length ? " " + candidateErrors.join("; ") : ""),
+    );
+  }
+  if (!selected && candidates.length > 0) {
+    throw new Error("An encrypted message-encryption key backup exists but could not be unlocked. Check the account password or restore a valid backup.");
+  }
+
+  if (!selected) {
+    setStatus("Creating your private message-encryption key...");
+    const created = await createMessageEncryptionKey(password);
+    selected = {
+      bundle: created.backup,
+      privateJwk: created.privateJwk,
+      publicKeyPem: created.publicKeyPem,
+      fingerprint: await fingerprintPublicPem(created.publicKeyPem),
+    };
+  } else {
+    await importMessageEncryptionPrivateJwk(selected.privateJwk);
+  }
+
+  activeMessageEncryptionPublicPem = selected.publicKeyPem;
+  localStorage.setItem(storageKey("message-encryption-private-key-encrypted", activeUser.id), JSON.stringify(selected.bundle));
+  localStorage.setItem(storageKey("message-encryption-public-key", activeUser.id), selected.publicKeyPem);
+
+  if (!remote || !remote.backup) {
+    setStatus("Registering your message-encryption public key...");
+    const challenge = [
+      "BlockSecure message-encryption-key registration v1",
+      activeUser.id,
+      selected.fingerprint,
+    ].join("\n");
+    const proofSignature = await sign(challenge);
+    await api("/api/account/message-encryption-key", {
+      method: "PUT",
+      body: JSON.stringify({
+        publicKeyPem: selected.publicKeyPem,
+        publicKeySha256: selected.fingerprint,
+        proofSignature,
+        backup: selected.bundle,
+      }),
+    });
+  }
+}
+
+async function importMessageEncryptionPublicKey(publicKeyPem) {
+  const base64 = publicKeyPem.replace(/-----[^-]+-----/g, "").replace(/\s/g, "");
+  const der = fromB64(base64);
+  return crypto.subtle.importKey(
+    "spki", der,
+    { name: "RSA-OAEP", hash: "SHA-256" },
+    false,
+    ["encrypt"],
+  );
+}
+
+async function encryptMessageDelivery(text, recipient) {
+  if (!activeMessageEncryptionPublicPem) throw new Error("Your message-encryption key is not unlocked. Log in again.");
+  if (!recipient?.messageEncryptionPublicKeyPem) {
+    throw new Error("The recipient must log in once to set up secure message delivery.");
+  }
+  const aesKey = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"],
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, enc(text));
+  const rawAesKey = await crypto.subtle.exportKey("raw", aesKey);
+  const recipients = new Map([
+    [activeUser.id, activeMessageEncryptionPublicPem],
+    [recipient.id, recipient.messageEncryptionPublicKeyPem],
+  ]);
+  const wrappedKeys = {};
+  for (const [userId, publicKeyPem] of recipients) {
+    const publicKey = await importMessageEncryptionPublicKey(publicKeyPem);
+    const wrappedKey = await crypto.subtle.encrypt({ name: "RSA-OAEP" }, publicKey, rawAesKey);
+    wrappedKeys[userId] = toB64(wrappedKey);
+  }
+  return {
+    version: 1,
+    algorithm: "RSA-OAEP-256+A256GCM",
+    iv: toB64(iv),
+    ciphertext: toB64(ciphertext),
+    wrappedKeys,
+  };
+}
+
+async function decryptMessageDelivery(delivery) {
+  if (!delivery || delivery.version !== 1 || delivery.algorithm !== "RSA-OAEP-256+A256GCM") {
+    throw new Error("Encrypted message content is unavailable.");
+  }
+  if (!activeMessageEncryptionKey) throw new Error("Unlock your message-encryption key by logging in again.");
+  const wrappedKey = delivery.wrappedKeys?.[activeUser.id];
+  if (!wrappedKey) throw new Error("This message was not encrypted for the active account.");
+  const rawAesKey = await crypto.subtle.decrypt(
+    { name: "RSA-OAEP" },
+    activeMessageEncryptionKey,
+    fromB64(wrappedKey),
+  );
+  const aesKey = await crypto.subtle.importKey("raw", rawAesKey, { name: "AES-GCM" }, false, ["decrypt"]);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: fromB64(delivery.iv) },
+    aesKey,
+    fromB64(delivery.ciphertext),
+  );
+  return new TextDecoder().decode(plaintext);
 }
 
 async function sign(text) {
@@ -286,6 +502,7 @@ async function ensureApplicationKey(password) {
 async function finishLogin(data, password) {
   storeSession(data.token, data.user);
   await ensureApplicationKey(password);
+  await ensureMessageEncryptionKey(password);
   location.href = "dashboard.html";
 }
 
@@ -381,15 +598,17 @@ async function sendMessage() {
   $("sendBtn").disabled = true;
   try {
     const messageId = "msg-" + crypto.randomUUID();
+    const recipient = userDirectory.find((user) => user.id === receiver);
+    if (!recipient) throw new Error("The selected recipient account is unavailable.");
+    const delivery = await encryptMessageDelivery(text, recipient);
     const messageHash = await sha256Hex(text);
     const signature = await sign(text);
     await api("/api/messages", {
       method: "POST",
-      body: JSON.stringify({ messageId, receiver, messageHash, signature }),
+      body: JSON.stringify({ messageId, receiver, messageHash, signature, delivery }),
     });
-    saveText(messageId, text);
     $("text").value = "";
-    setStatus("Signed message metadata recorded on Hyperledger Fabric.", "ok");
+    setStatus("Encrypted message delivered; its signed integrity proof was committed to Hyperledger Fabric.", "ok");
     await loadMessages();
   } catch (error) {
     setStatus("Send failed: " + error.message, "error");
@@ -403,16 +622,16 @@ function displayNameForSender(sender) {
   return user ? user.username : sender;
 }
 
-function renderMessages(records) {
+async function renderMessages(records) {
   const box = $("messages");
   box.textContent = "";
   if (!records.length) {
     box.textContent = "No messages for this account yet.";
     return;
   }
-  const texts = getTexts();
+  const localTexts = getTexts();
   const namesById = new Map(userDirectory.map((user) => [user.id, user.username]));
-  records.forEach((record) => {
+  for (const record of records) {
     const item = document.createElement("article");
     item.className = "msg";
     const meta = document.createElement("div");
@@ -420,7 +639,16 @@ function renderMessages(records) {
     meta.textContent = "From " + displayNameForSender(record.sender) + " to " + (namesById.get(record.receiver) || "unknown account") + " · " + record.messageId;
     const body = document.createElement("div");
     body.className = "body";
-    body.textContent = texts[record.messageId] ?? "Message text is not available in this browser. Only its digest and signature metadata are stored on the ledger.";
+    if (record.delivery) {
+      try {
+        body.textContent = await decryptMessageDelivery(record.delivery);
+      } catch {
+        body.textContent = "Encrypted message is unavailable on this device. Check that you are logged into the intended account and have its original key backup.";
+      }
+    } else {
+      body.textContent = localTexts[record.messageId]
+        ?? "This is an older message. Its encrypted delivery content was not saved by the previous version; only its digest and signature metadata remain on the ledger.";
+    }
     const hash = document.createElement("div");
     hash.className = "hash";
     hash.textContent = "SHA-256: " + record.messageHash;
@@ -431,7 +659,7 @@ function renderMessages(records) {
     verifyButton.onclick = () => verifyMessage(record);
     item.append(meta, body, hash, verifyButton);
     box.append(item);
-  });
+  }
 }
 
 async function loadMessages() {
@@ -444,8 +672,18 @@ async function loadMessages() {
 }
 
 async function verifyMessage(record) {
-  let message = getTexts()[record.messageId];
-  if (message === undefined) message = prompt("Paste the original message text to verify its SHA-256 digest:");
+  let message;
+  if (record.delivery) {
+    try {
+      message = await decryptMessageDelivery(record.delivery);
+    } catch (error) {
+      setStatus("Cannot verify this encrypted message: " + error.message, "error");
+      return;
+    }
+  } else {
+    message = getTexts()[record.messageId];
+  }
+  if (message === undefined) message = prompt("Paste the original message text to verify this older message's SHA-256 digest:");
   if (message === null || message === undefined) return;
   try {
     const hash = await sha256Hex(message);
@@ -460,7 +698,10 @@ function logout() {
   sessionStorage.removeItem("bs_session_token");
   sessionStorage.removeItem("bs_active_user");
   sessionStorage.removeItem("bs_active_private_jwk");
+  sessionStorage.removeItem("bs_active_message_encryption_private_jwk");
   activeSigningKey = null;
+  activeMessageEncryptionKey = null;
+  activeMessageEncryptionPublicPem = null;
   activeUser = null;
   location.href = "index.html";
 }
@@ -469,13 +710,16 @@ async function startDashboard() {
   const token = sessionStorage.getItem("bs_session_token");
   const userJson = sessionStorage.getItem("bs_active_user");
   const privateJwkJson = sessionStorage.getItem("bs_active_private_jwk");
-  if (!token || !userJson || !privateJwkJson) {
+  const messageEncryptionPrivateJwkJson = sessionStorage.getItem("bs_active_message_encryption_private_jwk");
+  if (!token || !userJson || !privateJwkJson || !messageEncryptionPrivateJwkJson) {
     location.href = "index.html";
     return;
   }
   try {
     activeUser = JSON.parse(userJson);
     await importApplicationSigningKey(JSON.parse(privateJwkJson));
+    await importMessageEncryptionPrivateJwk(JSON.parse(messageEncryptionPrivateJwkJson));
+    activeMessageEncryptionPublicPem = localStorage.getItem(storageKey("message-encryption-public-key", activeUser.id));
     $("who").textContent = activeUser.username;
     await api("/api/auth/me");
     await loadUsers();
