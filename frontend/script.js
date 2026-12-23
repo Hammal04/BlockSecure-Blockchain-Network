@@ -78,7 +78,7 @@ async function encryptPrivateJwk(privateJwk, password) {
 
 async function decryptPrivateJwk(bundle, password) {
   if (!bundle || bundle.version !== 1 || bundle.kdf !== "PBKDF2-SHA256" || bundle.cipher !== "AES-256-GCM") {
-    throw new Error("This account's encrypted signing-key record is invalid.");
+    throw new Error("This account's encrypted private-key record is invalid.");
   }
   const salt = Uint8Array.from(atob(bundle.salt), (character) => character.charCodeAt(0));
   const iv = Uint8Array.from(atob(bundle.iv), (character) => character.charCodeAt(0));
@@ -665,7 +665,7 @@ async function renderMessages(records) {
 async function loadMessages() {
   try {
     const records = await api("/api/messages");
-    renderMessages(Array.isArray(records) ? records : []);
+    await renderMessages(Array.isArray(records) ? records : []);
   } catch (error) {
     setStatus("Could not load messages: " + error.message, "error");
   }
