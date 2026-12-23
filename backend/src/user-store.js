@@ -83,6 +83,8 @@ export class UserStore {
         id: user.id,
         username: user.username,
         fabricIdentityId: user.fabricIdentityId || null,
+        messageEncryptionPublicKeyPem: user.messageEncryptionPublicKeyPem || null,
+        messageEncryptionPublicKeySha256: user.messageEncryptionPublicKeySha256 || null,
       }))
       .sort((a, b) => a.username.localeCompare(b.username));
   }
