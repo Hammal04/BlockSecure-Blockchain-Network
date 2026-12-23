@@ -722,6 +722,7 @@ async function startDashboard() {
     activeMessageEncryptionPublicPem = localStorage.getItem(storageKey("message-encryption-public-key", activeUser.id));
     $("who").textContent = activeUser.username;
     await api("/api/auth/me");
+    await ensureMessageEncryptionKeyUnlocked();
     await loadUsers();
     await loadMessages();
     $("sendBtn").onclick = sendMessage;
@@ -731,6 +732,22 @@ async function startDashboard() {
     setStatus(error.message, "error");
     if (error.status === 401) logout();
   }
+}
+
+async function ensureMessageEncryptionKeyUnlocked() {
+  if (activeMessageEncryptionPublicPem) return;
+  const remote = await api("/api/account/message-encryption-key");
+  if (!remote?.publicKeyPem || !remote?.publicKeySha256) {
+    throw new Error("Your message-encryption key is not registered. Log in again to initialize secure messaging.");
+  }
+  const privateJwk = JSON.parse(sessionStorage.getItem("bs_active_message_encryption_private_jwk") || "null");
+  if (!privateJwk) throw new Error("Unlock your message-encryption key by logging in again.");
+  const publicKeyPem = await publicPemFromMessageEncryptionPrivateJwk(privateJwk);
+  const fingerprint = await fingerprintPublicPem(publicKeyPem);
+  if (fingerprint !== remote.publicKeySha256.toLowerCase() || normPem(publicKeyPem) !== normPem(remote.publicKeyPem)) {
+    throw new Error("The active message-encryption private key does not match this account's registered public key.");
+  }
+  activeMessageEncryptionPublicPem = publicKeyPem;
 }
 
 if (document.body.dataset.page === "login") {
