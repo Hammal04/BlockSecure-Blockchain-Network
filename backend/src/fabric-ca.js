@@ -18,9 +18,19 @@ function resolvePath(value) {
 
 function enrollmentUrl(enrollmentId, secret, caUrl) {
   const url = new URL(caUrl);
-  url.username = enrollmentId;
-  url.password = secret;
-  return url.toString();
+
+  // Fabric CA expects the CA base URL with HTTP Basic credentials. Build the
+  // authority explicitly so WHATWG URL serialization cannot add a trailing
+  // slash or retain an unexpected path/query from the configured base URL.
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("FABRIC_CA_URL must use HTTP or HTTPS.");
+  }
+  if (url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("FABRIC_CA_URL must be the CA origin only, for example https://localhost:7054.");
+  }
+
+  const credentials = encodeURIComponent(enrollmentId) + ":" + encodeURIComponent(secret);
+  return url.protocol + "//" + credentials + "@" + url.host;
 }
 
 async function runCaClient(args) {
