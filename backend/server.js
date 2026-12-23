@@ -1,11 +1,12 @@
 import "dotenv/config";
-import { randomUUID } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify as verifySignature } from "node:crypto";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import { connectFabric } from "./src/fabric.js";
 import { provisionFabricIdentity } from "./src/fabric-ca.js";
 import { UserStore } from "./src/user-store.js";
+import { MessageStore } from "./src/message-store.js";
 import {
   createSessionToken,
   decryptPrivateKey,
@@ -16,6 +17,7 @@ import {
   verifySessionToken,
 } from "./src/security.js";
 import {
+  validateMessageEncryptionKeyRegistration,
   validateRecordMessage,
   validateSigningKeyChallenge,
   validateSigningKeyRegistration,
@@ -36,9 +38,10 @@ app.use(cors({
     return callback(new Error("Origin is not allowed by CORS."));
   },
 }));
-app.use(express.json({ limit: "24kb", strict: true }));
+app.use(express.json({ limit: "256kb", strict: true }));
 
 const userStore = new UserStore();
+const messageStore = new MessageStore();
 const pendingUsernames = new Set();
 const authWindows = new Map();
 
@@ -204,6 +207,80 @@ app.get("/api/users", requireAuth, (_request, response) => {
 
 // The server stores only the browser's password-encrypted key backup. It
 // cannot decrypt this bundle; the user password is never used as a server key.
+app.get("/api/account/message-encryption-key", requireAuth, (request, response) => {
+  const user = request.user;
+  if (!user.messageEncryptionPublicKeyPem || !user.messageEncryptionPublicKeySha256) {
+    return response.status(404).json({ error: "No message-encryption key is registered for this account yet." });
+  }
+  return response.json({
+    publicKeyPem: user.messageEncryptionPublicKeyPem,
+    publicKeySha256: user.messageEncryptionPublicKeySha256,
+    backup: user.encryptedMessageEncryptionPrivateKeyBackup || null,
+  });
+});
+
+function messageEncryptionKeyChallenge(userId, fingerprint) {
+  return [
+    "BlockSecure message-encryption-key registration v1",
+    userId,
+    fingerprint.toLowerCase(),
+  ].join("\n");
+}
+
+app.put("/api/account/message-encryption-key", requireAuth, async (request, response) => {
+  const errors = validateMessageEncryptionKeyRegistration(request.body);
+  if (errors.length) return response.status(400).json({ error: "Invalid message-encryption key registration.", details: errors });
+
+  let publicKey;
+  let fingerprint;
+  try {
+    publicKey = createPublicKey(request.body.publicKeyPem);
+    if (publicKey.asymmetricKeyType !== "rsa" || (publicKey.asymmetricKeyDetails?.modulusLength || 0) < 2048) {
+      return response.status(400).json({ error: "Message-encryption keys must be RSA keys of at least 2048 bits." });
+    }
+    const der = publicKey.export({ type: "spki", format: "der" });
+    fingerprint = createHash("sha256").update(der).digest("hex");
+  } catch {
+    return response.status(400).json({ error: "The message-encryption public key is invalid." });
+  }
+
+  if (fingerprint !== request.body.publicKeySha256.toLowerCase()) {
+    return response.status(400).json({ error: "The public-key fingerprint does not match the submitted key." });
+  }
+  if (request.user.messageEncryptionPublicKeySha256
+      && request.user.messageEncryptionPublicKeySha256 !== fingerprint) {
+    return response.status(409).json({ error: "A message-encryption key is already registered. Key rotation is not supported by this prototype." });
+  }
+
+  try {
+    const registered = await withUserContract(request.user, (contract) => contract.evaluateTransaction("GetSigningKey"));
+    const signingKey = decodeResult(registered);
+    if (!signingKey?.publicKeyPem || signingKey.signatureAlgorithm !== "RSA-PKCS1V15-SHA256") {
+      return response.status(409).json({ error: "Register the account's RSA application signing key before its message-encryption key." });
+    }
+    const challenge = messageEncryptionKeyChallenge(request.user.id, fingerprint);
+    const validProof = verifySignature(
+      "sha256",
+      Buffer.from(challenge, "utf8"),
+      createPublicKey(signingKey.publicKeyPem),
+      Buffer.from(request.body.proofSignature, "base64"),
+    );
+    if (!validProof) return response.status(403).json({ error: "Message-encryption key proof of possession failed." });
+
+    await userStore.update({
+      ...request.user,
+      messageEncryptionPublicKeyPem: request.body.publicKeyPem.trim(),
+      messageEncryptionPublicKeySha256: fingerprint,
+      encryptedMessageEncryptionPrivateKeyBackup: request.body.backup,
+      messageEncryptionKeyUpdatedAt: new Date().toISOString(),
+    });
+    return response.status(201).json({ message: "Message-encryption public key and encrypted private-key backup saved." });
+  } catch (error) {
+    console.error("Message-encryption key registration failed:", String(error?.message || ""));
+    return response.status(502).json({ error: "Unable to register this account's message-encryption key." });
+  }
+});
+
 app.get("/api/account/signing-key-backup", requireAuth, (request, response) => {
   if (!request.user.encryptedApplicationSigningKeyBackup) {
     return response.status(404).json({ error: "No encrypted application-key backup exists for this account." });
@@ -300,30 +377,50 @@ app.get("/api/signing-key", requireAuth, async (request, response) => {
 });
 
 app.post("/api/messages", requireAuth, async (request, response) => {
-  const errors = validateRecordMessage(request.body);
-  if (errors.length) return response.status(400).json({ error: "Invalid request", details: errors });
-  const { messageId, receiver, messageHash, signature } = request.body;
-  if (!userStore.getById(receiver.trim())) {
-    return response.status(404).json({ error: "The selected recipient account does not exist." });
+  const { messageId, receiver, messageHash, signature, delivery } = request.body || {};
+  if (typeof receiver !== "string") return response.status(400).json({ error: "receiver is required." });
+  const recipient = userStore.getById(receiver.trim());
+  if (!recipient) return response.status(404).json({ error: "The selected recipient account does not exist." });
+  if (!request.user.messageEncryptionPublicKeyPem || !recipient.messageEncryptionPublicKeyPem) {
+    return response.status(409).json({ error: "Both sender and recipient must log in once after the secure-delivery update to register their message-encryption keys." });
   }
+  const expectedWrappedKeyIds = [...new Set([request.user.id, recipient.id])];
+  const errors = validateRecordMessage(request.body, expectedWrappedKeyIds);
+  if (errors.length) return response.status(400).json({ error: "Invalid encrypted message delivery.", details: errors });
+
+  const normalizedMessageId = messageId.trim();
   try {
-    await withUserContract(request.user, (contract) => contract.submitTransaction(
-      "RecordMessage",
-      messageId.trim(),
-      receiver.trim(),
-      messageHash.trim().toLowerCase(),
-      signature.trim(),
-    ));
+    await messageStore.create({
+      messageId: normalizedMessageId,
+      senderUserId: request.user.id,
+      receiverUserId: recipient.id,
+      delivery,
+      createdAt: new Date().toISOString(),
+    });
+    try {
+      await withUserContract(request.user, (contract) => contract.submitTransaction(
+        "RecordMessage", normalizedMessageId, recipient.id,
+        messageHash.trim().toLowerCase(), signature.trim(),
+      ));
+    } catch (error) {
+      await messageStore.delete(normalizedMessageId).catch((cleanupError) => {
+        console.error("Failed to roll back pending encrypted message:", String(cleanupError?.message || ""));
+      });
+      throw error;
+    }
     return response.status(201).json({
-      message: "Signed message metadata committed to the BlockSecure ledger.",
-      messageId: messageId.trim(),
+      message: "Encrypted message delivered and signed integrity metadata committed to Hyperledger Fabric.",
+      messageId: normalizedMessageId,
     });
   } catch (error) {
-    const detail = String(error?.message || "");
-    if (detail.includes("already exists")) return response.status(409).json({ error: "A message with this messageId already exists." });
-    if (detail.includes("no signing key is registered")) return response.status(409).json({ error: "Register this account's signing key before sending messages." });
-    console.error("RecordMessage transaction failed:", detail);
-    return response.status(502).json({ error: "The blockchain transaction failed." });
+    if (error.code === "MESSAGE_EXISTS" || String(error?.message || "").includes("already exists")) {
+      return response.status(409).json({ error: "A message with this messageId already exists." });
+    }
+    if (String(error?.message || "").includes("no signing key is registered")) {
+      return response.status(409).json({ error: "Register this account's signing key before sending messages." });
+    }
+    console.error("RecordMessage transaction failed:", String(error?.message || ""));
+    return response.status(502).json({ error: "The message could not be committed and delivered." });
   }
 });
 
@@ -339,7 +436,12 @@ app.get("/api/messages", requireAuth, async (request, response) => {
       const received = decodeResult(receivedResult) || [];
       const unique = new Map();
       for (const record of [...sent, ...received]) unique.set(record.messageId, record);
-      return [...unique.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+      return [...unique.values()]
+        .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+        .map((record) => ({
+          ...record,
+          delivery: messageStore.getDeliveryForUser(record.messageId, request.user.id),
+        }));
     });
     return response.json(records);
   } catch (error) {
@@ -361,7 +463,10 @@ app.get("/api/messages/:messageId", requireAuth, async (request, response) => {
       }
       return value;
     });
-    return response.json(record);
+    return response.json({
+      ...record,
+      delivery: messageStore.getDeliveryForUser(record.messageId, request.user.id),
+    });
   } catch (error) {
     if (error.code === "NOT_FOUND" || String(error?.message || "").includes("does not exist")) {
       return response.status(404).json({ error: "Message record not found." });
@@ -409,7 +514,7 @@ app.use((error, _request, response, _next) => {
 let server;
 try {
   validateSecurityConfiguration();
-  await userStore.initialize();
+  await Promise.all([userStore.initialize(), messageStore.initialize()]);
   server = app.listen(port, host, () => {
     console.log("BlockSecure multi-user API listening on http://" + host + ":" + port);
   });

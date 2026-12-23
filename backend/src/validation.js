@@ -89,24 +89,65 @@ export function validateEncryptedSigningKeyBackup(backup) {
   return [];
 }
 
-export function validateRecordMessage(body) {
+export function validateMessageEncryptionKeyRegistration(body) {
   const errors = [];
+  if (!body || typeof body !== "object" || Array.isArray(body)) return ["Request body must be a JSON object."];
+  if (!isValidPublicKeyPEM(body.publicKeyPem)) errors.push("publicKeyPem must be a PEM-encoded RSA public key.");
+  if (!isValidSha256(body.publicKeySha256)) errors.push("publicKeySha256 must be a 64-character SHA-256 hexadecimal digest.");
+  if (!isValidBase64(body.proofSignature)) errors.push("proofSignature must be valid Base64 data.");
+  errors.push(...validateEncryptedSigningKeyBackup(body.backup));
+  return errors;
+}
 
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return ["Request body must be a JSON object."];
-  }
+function isBoundedBase64(value, maximumBytes, minimumBytes = 1) {
+  if (typeof value !== "string" || value.length === 0 || value.length > Math.ceil(maximumBytes * 4 / 3) + 8) return false;
+  const normalized = value.trim();
+  if (!normalized || normalized.length % 4 !== 0
+      || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(normalized)) return false;
+  const decoded = Buffer.from(normalized, "base64");
+  return decoded.length >= minimumBytes && decoded.length <= maximumBytes;
+}
 
-  if (!isValidMessageId(body.messageId)) {
-    errors.push("messageId must be 1-128 letters, numbers, dots, underscores, or hyphens.");
+export function validateMessageDelivery(delivery, expectedUserIds = []) {
+  const errors = [];
+  if (!delivery || typeof delivery !== "object" || Array.isArray(delivery)) {
+    return ["delivery must be an object containing encrypted message content."];
   }
+  if (delivery.version !== 1 || delivery.algorithm !== "RSA-OAEP-256+A256GCM") {
+    errors.push("delivery uses an unsupported encryption format.");
+  }
+  if (!isBoundedBase64(delivery.iv, 12, 12)) errors.push("delivery.iv must be a Base64-encoded 12-byte AES-GCM nonce.");
+  if (!isBoundedBase64(delivery.ciphertext, 128 * 1024, 17)) {
+    errors.push("delivery.ciphertext must be valid bounded Base64 AES-GCM ciphertext.");
+  }
+  if (!delivery.wrappedKeys || typeof delivery.wrappedKeys !== "object" || Array.isArray(delivery.wrappedKeys)) {
+    errors.push("delivery.wrappedKeys must map account IDs to wrapped AES keys.");
+  } else {
+    const keys = Object.keys(delivery.wrappedKeys);
+    if (expectedUserIds.length && (
+      keys.length !== new Set(expectedUserIds).size
+      || keys.some((id) => !expectedUserIds.includes(id))
+      || expectedUserIds.some((id) => !Object.prototype.hasOwnProperty.call(delivery.wrappedKeys, id))
+    )) errors.push("delivery.wrappedKeys must contain exactly the sender and recipient account IDs.");
+    for (const id of keys) {
+      if (!id || !isBoundedBase64(delivery.wrappedKeys[id], 512, 256)) {
+        errors.push("Each wrapped AES key must be a Base64-encoded RSA ciphertext.");
+        break;
+      }
+    }
+  }
+  return errors;
+}
+
+export function validateRecordMessage(body, expectedUserIds = []) {
+  const errors = [];
+  if (!body || typeof body !== "object" || Array.isArray(body)) return ["Request body must be a JSON object."];
+  if (!isValidMessageId(body.messageId)) errors.push("messageId must be 1-128 letters, numbers, dots, underscores, or hyphens.");
   if (typeof body.receiver !== "string" || body.receiver.trim().length === 0 || body.receiver.length > 256) {
     errors.push("receiver is required and must be at most 256 characters.");
   }
-  if (!isValidSha256(body.messageHash)) {
-    errors.push("messageHash must be a 64-character SHA-256 hexadecimal digest.");
-  }
-  if (!isValidBase64(body.signature)) {
-    errors.push("signature must be valid Base64 data.");
-  }
+  if (!isValidSha256(body.messageHash)) errors.push("messageHash must be a 64-character SHA-256 hexadecimal digest.");
+  if (!isValidBase64(body.signature)) errors.push("signature must be valid Base64 data.");
+  errors.push(...validateMessageDelivery(body.delivery, expectedUserIds));
   return errors;
 }
